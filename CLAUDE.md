@@ -18,13 +18,15 @@ python3 -m venv .venv && .venv/bin/python -m pip install -e '.[dev]'
 .venv/bin/python -m pip install -e '.[browser]' && .venv/bin/python -m playwright install chromium   # optional browser checks
 ```
 
+Lint: `ruff` is configured in `pyproject.toml` (line length 100) but is not in the `dev` extras. Install it first: `.venv/bin/python -m pip install ruff && .venv/bin/python -m ruff check studio tests`.
+
 There is no build step and no JS toolchain. The UI is plain `studio/static/{index.html,app.js,studio.css}`. Tests run offline with temporary data directories, mocked providers and a mocked browser check. Keep them offline.
 
 Runtime config: `STUDIO_PROVIDER_URL`, `STUDIO_MODEL`, `STUDIO_API_KEY`, `STUDIO_VISION_SUPPORTED`, `STUDIO_CODE_MAX_TOKENS`, `STUDIO_REASONING_EFFORT`, `STUDIO_AUTO_REPAIR`, `STUDIO_DATA_DIR` (default `.studio-data/`). Settings saved through the UI live in the data directory. The API never returns the key.
 
 ## Architecture
 
-- `studio/app.py` holds all routes and the generation pipeline. `create_app()` builds the app. The lifespan hook runs `init_db`, marks unfinished operations `interrupted`, and creates a one-slot `generation_lock`.
+- `studio/app.py` (about 2,000 lines) holds all routes and the generation pipeline. Search it with `rg` instead of reading it whole. `create_app()` builds the app. The lifespan hook runs `init_db`, marks unfinished operations `interrupted`, and creates a one-slot `generation_lock`.
 - Every generation is an **operation row** written to SQLite before provider work starts. `_create_operation` enforces idempotency keys and a cap of 4 active operations. `_launch` starts `_run_operation` as an asyncio task. It handles three kinds: `directions`, `prototype` and `refine`. Stages are `generating`, `checking`, `repairing` and `saving`.
 - A retry makes a new operation that reuses the failed attempt's frozen instruction, reference snapshot and asset snapshot (`_reference`, `_assets` in `request_json`).
 - `_generate_artifact` calls the provider, which streams a strict JSON reply (`html`, requirement report, assumptions). It then runs `artifact.validate_html`, `checks.browser_check` (optional Playwright) and `_feature_report`. It makes at most one evidence-driven repair call. Model claims and browser observations are stored separately and must stay distinct.
