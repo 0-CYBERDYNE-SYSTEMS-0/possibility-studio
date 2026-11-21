@@ -662,7 +662,7 @@ body[data-view="shape"] .board-panel:not([hidden]) { flex: 1; min-height: 0; ove
 .board-shape-box.is-shadow { border-color: transparent; }
 .board-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); align-items: start; gap: 12px; }
 .board-tile { display: grid; min-width: 0; border: 1px solid var(--line); background: var(--paper-bright); animation: board-in .45s ease both; }
-.board-tile.is-wide { grid-column: span 2; }
+.board-tile.is-wide { grid-column: 1 / -1; }
 .board-tile.is-live { grid-column: 1 / -1; border-color: var(--orange); box-shadow: 0 0 0 1px var(--orange); }
 .board-tile.is-repaired { border-color: var(--green); }
 .board-tile-view { position: relative; overflow: hidden; aspect-ratio: var(--vw, 16) / var(--vh, 10); background: #fff; }
@@ -709,4 +709,7 @@ body[data-view="shape"] .board-panel:not([hidden]) { flex: 1; min-height: 0; ove
   .board-swatch { flex: none; scroll-snap-align: start; }
   .board-grid { grid-template-columns: minmax(0, 1fr); }
   .board-phases li { padding: 3px 7px; font-size: 9px; }
+  body[data-view="build"] .activity-panel .activity-detail,
+  body[data-view="build"] .activity-panel .build-steps,
+  body[data-view="build"] .activity-panel .build-watch { display: none; }
 }

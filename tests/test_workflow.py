@@ -303,6 +303,11 @@ def test_sample_workflow_refines_immutably_and_reopens_without_generation(client
         json={"instruction": "Give the item a more tactile open state."},
     ).json()
     refined = wait_for_operation(client, refinement["operation_id"])
+    prompts = [json.dumps(call["messages"]) for call in calls]
+    prototype_prompt = next(text for text in prompts if "Additional user direction" in text)
+    refine_prompt = next(text for text in prompts if "Refine the existing source" in text)
+    assert "--color-" in prototype_prompt
+    assert "--color-" not in refine_prompt
     assert refined["status"] == "succeeded", refined.get("error")
     revision2_id = refined["result"]["revision_id"]
     revision2 = client.get(f"/api/revisions/{revision2_id}").json()
