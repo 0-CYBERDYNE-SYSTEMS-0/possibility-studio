@@ -20,6 +20,9 @@
     watchers: new Map(),
     activity: null,
     activityTimer: null,
+    board: null,
+    boardActive: false,
+    directionsStream: null,
     clearKeyNext: false,
     toastTimer: null,
   };
@@ -315,6 +318,7 @@
       const pinned = code.scrollHeight - code.scrollTop - code.clientHeight < 40;
       code.textContent = build.code.length > 60000 ? "…\n" + build.code.slice(-60000) : build.code;
       if (pinned) code.scrollTop = code.scrollHeight;
+      if (build.board) state.board.update(build.code, build.serial);
       const now = Date.now();
       if (state.buildTab === "preview" && now - build.lastPreview > 4000 && build.code) {
         build.lastPreview = now;
@@ -328,13 +332,18 @@
   }
 
   function updateBuildView(operation) {
+    if (operation.kind === "directions") updateDirectionStream(operation);
     if (operation.kind === "directions" || operation.status !== "running") {
+      if (state.build && state.build.board && state.build.id === operation.id && operation.status !== "queued") {
+        state.board.stop(operation.status === "succeeded" ? "done" : "failed");
+      }
       resetBuildView();
       return;
     }
     if (!state.build || state.build.id !== operation.id) {
       resetBuildView();
-      state.build = { id: operation.id, acc: {}, current: null, since: 0, serial: 0, code: "", fetching: false, lastPreview: 0 };
+      state.build = { id: operation.id, acc: {}, current: null, since: 0, serial: 0, code: "", fetching: false, lastPreview: 0, board: operation.kind === "prototype" };
+      if (state.build.board) startBoard(operation);
     }
     const build = state.build;
     const stage = operation.stage || "generating";
@@ -351,7 +360,89 @@
     renderBuildSteps(build);
     renderBuildMeter(operation.progress);
     $("#build-watch").hidden = false;
-    if ($("#build-watch").open && operation.progress) pullBuildDraft(build);
+    if (build.board) {
+      state.board.setStage(stage);
+      state.board.setProgress(operation.progress);
+    }
+    if (($("#build-watch").open || build.board) && operation.progress) pullBuildDraft(build);
+  }
+
+  function boardMeta(alternativeId) {
+    const project = state.project || {};
+    const alternative = (project.alternatives || []).find((item) => item.id === alternativeId);
+    return {
+      title: project.title,
+      brief: project.brief,
+      direction: alternative ? alternative.direction : null,
+      referenceUrl: project.reference_url ? project.reference_url + "?v=" + encodeURIComponent(project.updated_at) : null,
+      assets: project.assets || [],
+    };
+  }
+
+  function startBoard(operation) {
+    const build = state.build;
+    state.board.start(boardMeta(operation.alternative_id));
+    state.boardActive = true;
+    state.showDirections = false;
+    syncView();
+    for (const id of ["preview-empty", "preview-panel", "source-panel", "canvas-actions", "canvas-meta", "sandbox-note", "preview-error"]) {
+      $("#" + id).hidden = true;
+    }
+    $("#board-panel").hidden = false;
+    const known = (state.project && state.project.alternatives || []).some((item) => item.id === operation.alternative_id);
+    if (known || !state.projectId) return;
+    const projectId = state.projectId;
+    api("/api/projects/" + encodeURIComponent(projectId)).then((project) => {
+      if (state.build !== build || state.projectId !== projectId || build.code) return;
+      state.project = Object.assign(project, { assets: state.project.assets });
+      state.board.start(boardMeta(operation.alternative_id));
+    }).catch(() => {});
+  }
+
+  async function updateDirectionStream(operation) {
+    if (operation.status !== "running") {
+      if (state.directionsStream && state.directionsStream.id === operation.id) state.directionsStream = null;
+      return;
+    }
+    if (!state.directionsStream || state.directionsStream.id !== operation.id) {
+      state.directionsStream = { id: operation.id, count: -1, fetching: false };
+    }
+    const stream = state.directionsStream;
+    if (stream.count < 0) {
+      stream.count = 0;
+      drawStreamingDirections([]);
+    }
+    if (stream.fetching) return;
+    stream.fetching = true;
+    const epoch = state.viewEpoch;
+    try {
+      const data = await api("/api/operations/" + encodeURIComponent(operation.id) + "/cards");
+      if (state.directionsStream !== stream || epoch !== state.viewEpoch) return;
+      if (!data.active || data.cards.length === stream.count) return;
+      stream.count = data.cards.length;
+      drawStreamingDirections(data.cards);
+    } catch {
+      // Streamed cards are optional. The saved result replaces them.
+    } finally {
+      stream.fetching = false;
+    }
+  }
+
+  function drawStreamingDirections(cards) {
+    const items = cards.slice(0, 3).map((direction) => directionCard(direction, null));
+    for (let index = items.length; index < 3; index += 1) {
+      const slot = document.createElement("article");
+      slot.className = "direction-card is-pending";
+      const label = document.createElement("span");
+      label.className = "card-axis";
+      label.textContent = "Direction " + String(index + 1).padStart(2, "0");
+      const copy = document.createElement("p");
+      copy.className = "card-thesis";
+      copy.textContent = index === items.length ? "Writing…" : "Waiting…";
+      slot.append(label, copy);
+      items.push(slot);
+    }
+    $("#directions-grid").replaceChildren(...items);
   }
 
   function setupBuildView() {
@@ -459,32 +550,61 @@
       return;
     }
     const operationId = state.project.latest_directions_operation_id;
-    for (const direction of result.directions) {
-      const card = document.createElement("article");
-      card.className = "direction-card";
-      const axis = document.createElement("span");
-      axis.className = "card-axis";
-      axis.textContent = direction.axis;
-      const title = document.createElement("h3");
-      title.textContent = direction.title;
-      const thesis = document.createElement("p");
-      thesis.className = "card-thesis";
-      thesis.textContent = direction.thesis;
-      const points = document.createElement("div");
-      points.className = "card-points";
-      for (const [label, value] of [["Benefit", direction.benefit], ["Tradeoff", direction.tradeoff]]) {
-        const point = document.createElement("p");
-        point.className = "card-point";
-        const lead = document.createElement("b");
-        lead.textContent = label + " · ";
-        point.append(lead, document.createTextNode(value));
-        points.append(point);
+    for (const direction of result.directions) grid.append(directionCard(direction, operationId));
+  }
+
+  function directionCard(direction, operationId) {
+    const card = document.createElement("article");
+    card.className = "direction-card";
+    const axis = document.createElement("span");
+    axis.className = "card-axis";
+    axis.textContent = direction.axis;
+    const title = document.createElement("h3");
+    title.textContent = direction.title;
+    const thesis = document.createElement("p");
+    thesis.className = "card-thesis";
+    thesis.textContent = direction.thesis;
+    const style = document.createElement("div");
+    style.className = "card-style";
+    if (Array.isArray(direction.palette) && direction.palette.length) {
+      const strip = document.createElement("span");
+      strip.className = "card-palette";
+      strip.setAttribute("role", "img");
+      strip.setAttribute("aria-label", "Palette: " + direction.palette.map((item) => item.name).join(", "));
+      for (const color of direction.palette) {
+        const chip = document.createElement("i");
+        chip.style.backgroundColor = color.hex;
+        chip.title = color.name + " " + color.hex;
+        strip.append(chip);
       }
-      const inference = document.createElement("p");
-      inference.className = "card-inference";
-      inference.textContent = "Behavior assumption · inferred: " + direction.behavior_assumption;
-      const footer = document.createElement("div");
-      footer.className = "card-footer";
+      style.append(strip);
+    }
+    if (direction.type && direction.type.display) {
+      const type = document.createElement("span");
+      type.className = "card-type";
+      const sample = document.createElement("b");
+      sample.textContent = "Aa";
+      sample.style.fontFamily = direction.type.display;
+      const family = (stack) => (stack.split(",")[0] || "").trim().replace(/^["']|["']$/g, "");
+      type.append(sample, document.createTextNode(family(direction.type.display) + " / " + family(direction.type.body)));
+      style.append(type);
+    }
+    const points = document.createElement("div");
+    points.className = "card-points";
+    for (const [label, value] of [["Benefit", direction.benefit], ["Tradeoff", direction.tradeoff]]) {
+      const point = document.createElement("p");
+      point.className = "card-point";
+      const lead = document.createElement("b");
+      lead.textContent = label + " · ";
+      point.append(lead, document.createTextNode(value));
+      points.append(point);
+    }
+    const inference = document.createElement("p");
+    inference.className = "card-inference";
+    inference.textContent = "Behavior assumption · inferred: " + direction.behavior_assumption;
+    const footer = document.createElement("div");
+    footer.className = "card-footer";
+    if (operationId) {
       const choose = makeButton("card-choose", "", () => chooseDirection(operationId, direction.id));
       const text = document.createElement("span");
       text.textContent = "Build this";
@@ -493,9 +613,17 @@
       arrow.setAttribute("aria-hidden", "true");
       choose.append(text, arrow);
       footer.append(choose);
-      card.append(axis, title, thesis, points, inference, footer);
-      grid.append(card);
+    } else {
+      card.classList.add("is-streamed");
+      const wait = document.createElement("span");
+      wait.className = "card-wait";
+      wait.textContent = "Saving with the other directions…";
+      footer.append(wait);
     }
+    card.append(axis, title, thesis);
+    if (style.children.length) card.append(style);
+    card.append(points, inference, footer);
+    return card;
   }
 
   function relativeTime(iso) {
@@ -780,8 +908,9 @@
 
   function syncView() {
     document.body.dataset.view = !state.project ? "start"
-      : state.revision && !state.showDirections ? "shape" : "pick";
-    $("#back-to-canvas").hidden = !state.revision;
+      : state.boardActive && !state.showDirections ? "build"
+        : state.revision && !state.showDirections ? "shape" : "pick";
+    $("#back-to-canvas").hidden = !state.revision && !state.boardActive;
   }
 
   function showProject() {
@@ -829,6 +958,7 @@
     }, epoch);
     state.projectId = projectId;
     state.showDirections = false;
+    state.boardActive = false;
     loadProjectDrafts();
     setAssetUploadStatus("");
     state.project = null;
@@ -847,6 +977,7 @@
       if (epoch !== state.viewEpoch || state.projectId !== projectId) return;
       state.project.assets = Array.isArray(assets.assets) ? assets.assets : [];
       showProject();
+      $("#board-panel").hidden = true;
       $("#preview-empty").hidden = false;
       $("#canvas-actions").hidden = true;
       $("#canvas-meta").hidden = true;
@@ -923,7 +1054,11 @@
       state.activeRevisionId = revision.id;
       state.activeAlternativeId = revision.alternative_id;
       state.showDirections = false;
+      state.boardActive = false;
       syncView();
+      $("#board-panel").hidden = true;
+      $("#board-tab").classList.remove("active");
+      $("#board-tab").setAttribute("aria-selected", "false");
       $("#preview-empty").hidden = true;
       $("#canvas-actions").hidden = false;
       $("#canvas-meta").hidden = false;
@@ -1182,6 +1317,8 @@
       if (watcher.controller) watcher.controller.abort();
     }
     state.watchers.clear();
+    resetBuildView();
+    state.directionsStream = null;
   }
 
   async function watchOperation(operationInfo) {
@@ -1515,13 +1652,14 @@
   }
 
   function switchView(view) {
-    const preview = view === "preview";
-    $("#preview-panel").hidden = !preview;
-    $("#source-panel").hidden = preview;
-    $("#preview-tab").classList.toggle("active", preview);
-    $("#source-tab").classList.toggle("active", !preview);
-    $("#preview-tab").setAttribute("aria-selected", String(preview));
-    $("#source-tab").setAttribute("aria-selected", String(!preview));
+    for (const name of ["preview", "source", "board"]) {
+      $("#" + name + "-panel").hidden = name !== view;
+      $("#" + name + "-tab").classList.toggle("active", name === view);
+      $("#" + name + "-tab").setAttribute("aria-selected", String(name === view));
+    }
+    if (view === "board" && state.revision) {
+      state.board.showSaved(boardMeta(state.revision.alternative_id), state.revision.source_html);
+    }
   }
 
   function bindEvents() {
@@ -1560,6 +1698,10 @@
     });
     $("#back-to-canvas").addEventListener("click", () => {
       state.showDirections = false;
+      if (state.boardActive && !state.build && state.activeRevisionId) {
+        openRevision(state.activeRevisionId, false);
+        return;
+      }
       syncView();
     });
     const detailsDialog = $("#details-dialog");
@@ -1577,6 +1719,7 @@
     });
     $("#preview-tab").addEventListener("click", () => switchView("preview"));
     $("#source-tab").addEventListener("click", () => switchView("source"));
+    $("#board-tab").addEventListener("click", () => switchView("board"));
     $("#reference-image").addEventListener("change", () => {
       const file = $("#reference-image").files[0];
       $("#upload-name").textContent = file ? file.name : "＋ Reference image";
@@ -1789,6 +1932,8 @@
     setupFields();
     setupInspector();
     setupBuildView();
+    state.board = window.StudioBoard.create($("#board-panel"));
+    window.addEventListener("resize", () => state.board.refit());
     setupTheme();
     setupMenus();
     setupDock();

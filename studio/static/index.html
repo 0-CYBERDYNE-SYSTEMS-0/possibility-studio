@@ -7,6 +7,7 @@
   <title>Possibility Studio</title>
   <script src="/static/theme.js"></script>
   <link rel="stylesheet" href="/static/studio.css">
+  <script src="/static/board.js" defer></script>
   <script src="/static/app.js" defer></script>
 </head>
 <body data-view="start">
@@ -141,6 +142,7 @@
               <div class="source-tabs" role="tablist" aria-label="Prototype view">
                 <button class="source-tab active" id="preview-tab" role="tab" aria-selected="true" aria-controls="preview-panel" type="button">Preview</button>
                 <button class="source-tab" id="source-tab" role="tab" aria-selected="false" aria-controls="source-panel" type="button">Source</button>
+                <button class="source-tab" id="board-tab" role="tab" aria-selected="false" aria-controls="board-panel" type="button">Board</button>
               </div>
               <button class="source-tab" id="inspect-toggle" type="button" aria-pressed="false">Point at a part</button>
               <button class="source-tab fullscreen-button" id="fullscreen-button" type="button">Fullscreen</button>
@@ -164,6 +166,7 @@
             <div class="preview-panel" id="preview-panel" role="tabpanel" aria-labelledby="preview-tab" hidden>
               <iframe id="prototype-frame" title="Runnable prototype preview" sandbox="allow-scripts"></iframe>
             </div>
+            <div class="board-panel" id="board-panel" role="tabpanel" aria-label="Build board" hidden></div>
             <div class="source-panel" id="source-panel" role="tabpanel" aria-labelledby="source-tab" hidden>
               <pre><code id="source-code"></code></pre>
             </div>
