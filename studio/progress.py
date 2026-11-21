@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import time
 
 _runs: dict[str, dict] = {}
@@ -123,6 +124,49 @@ def decode_json_string(buffer: str, key: str) -> str | None:
             code = 0xFFFD
         out.append(chr(code))
     return "".join(out)
+
+
+def cards(operation_id: str) -> dict:
+    run = _runs.get(operation_id)
+    if not run:
+        return {"active": False, "cards": []}
+    buffer = run["text"]
+    found: list[dict] = []
+    key = buffer.find('"directions"')
+    start = buffer.find("[", key) if key >= 0 else -1
+    if start < 0:
+        return {"active": True, "cards": found}
+    depth = 0
+    in_string = False
+    escaped = False
+    begin = 0
+    for index in range(start + 1, len(buffer)):
+        char = buffer[index]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif char == "{":
+            if depth == 0:
+                begin = index
+            depth += 1
+        elif char == "}" and depth:
+            depth -= 1
+            if depth == 0:
+                try:
+                    card = json.loads(buffer[begin:index + 1])
+                except ValueError:
+                    continue
+                if isinstance(card, dict):
+                    found.append(card)
+        elif char == "]" and depth == 0:
+            break
+    return {"active": True, "cards": found}
 
 
 def draft(operation_id: str, serial: int, offset: int) -> dict:

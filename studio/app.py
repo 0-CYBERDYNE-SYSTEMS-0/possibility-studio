@@ -62,8 +62,28 @@ DIRECTIONS_FORMAT = {
                 "maxItems": 3,
                 "items": {
                     "type": "object",
-                    "properties": {"id": {"type": "string"}, **{f: {"type": "string"} for f in _DIRECTION_FIELDS}},
-                    "required": ["id", *_DIRECTION_FIELDS],
+                    "properties": {
+                        "id": {"type": "string"},
+                        **{f: {"type": "string"} for f in _DIRECTION_FIELDS},
+                        "palette": {
+                            "type": "array",
+                            "minItems": 4,
+                            "maxItems": 6,
+                            "items": {
+                                "type": "object",
+                                "properties": {"name": {"type": "string"}, "hex": {"type": "string"}},
+                                "required": ["name", "hex"],
+                                "additionalProperties": False,
+                            },
+                        },
+                        "type": {
+                            "type": "object",
+                            "properties": {"display": {"type": "string"}, "body": {"type": "string"}},
+                            "required": ["display", "body"],
+                            "additionalProperties": False,
+                        },
+                    },
+                    "required": ["id", *_DIRECTION_FIELDS, "palette", "type"],
                     "additionalProperties": False,
                 },
             }
@@ -368,7 +388,7 @@ async def _run_operation(app: FastAPI, operation_id: str) -> None:
                 )
 
             if kind == "directions":
-                result, model_name = await _generate_directions(root, config, request_data)
+                result, model_name = await _generate_directions(root, config, request_data, operation_id)
                 with connect(root, immediate=True) as db:
                     db.execute(
                         """
@@ -660,7 +680,61 @@ def _launch_suggestions(app: FastAPI, revision_id: str) -> None:
     task.add_done_callback(app.state.tasks.discard)
 
 
-async def _generate_directions(root: Path, config, request_data: dict) -> tuple[dict, str]:
+_HEX_COLOR = re.compile(r"#[0-9a-fA-F]{6}")
+_FONT_STACK = re.compile(r"[A-Za-z0-9 ,'\"-]+")
+
+
+def _clean_palette(value) -> list[dict[str, str]] | None:
+    if not isinstance(value, list) or not 4 <= len(value) <= 6:
+        return None
+    colors = []
+    for item in value:
+        if not isinstance(item, dict):
+            return None
+        name, hex_value = item.get("name"), item.get("hex")
+        if not isinstance(name, str) or not name.strip() or len(name) > 40:
+            return None
+        if not isinstance(hex_value, str) or not _HEX_COLOR.fullmatch(hex_value):
+            return None
+        colors.append({"name": name.strip(), "hex": hex_value.lower()})
+    return colors
+
+
+def _clean_type(value) -> dict[str, str] | None:
+    if not isinstance(value, dict):
+        return None
+    stacks = {}
+    for key in ("display", "body"):
+        stack = value.get(key)
+        if not isinstance(stack, str) or not stack.strip() or len(stack) > 120 or not _FONT_STACK.fullmatch(stack):
+            return None
+        stacks[key] = stack.strip()
+    return stacks
+
+
+def _clean_direction(card, raw: str | None = None) -> dict:
+    if not isinstance(card, dict):
+        raise ProviderError("A direction card was incomplete.", raw)
+    direction_id = card.get("id")
+    if not isinstance(direction_id, str) or not re.fullmatch(r"[a-z0-9-]{1,50}", direction_id):
+        raise ProviderError("A direction card had an invalid identifier.", raw)
+    cleaned = {"id": direction_id}
+    for field in _DIRECTION_FIELDS:
+        value = card.get(field)
+        if not isinstance(value, str) or not value.strip() or len(value) > 600:
+            raise ProviderError("A direction card was incomplete or too long.", raw)
+        cleaned[field] = value.strip()
+    palette = _clean_palette(card.get("palette"))
+    if palette:
+        cleaned["palette"] = palette
+    type_stacks = _clean_type(card.get("type"))
+    if type_stacks:
+        cleaned["type"] = type_stacks
+    cleaned["layout"] = "generated"
+    return cleaned
+
+
+async def _generate_directions(root: Path, config, request_data: dict, operation_id: str) -> tuple[dict, str]:
     project = _get_project(root, request_data["project_id"])
     if not project:
         raise RuntimeError("The saved project could not be found.")
@@ -698,18 +772,28 @@ async def _generate_directions(root: Path, config, request_data: dict) -> tuple[
         "Return only one JSON object shaped as "
         '{"directions":[{"id":"short-kebab-id","title":"...","thesis":"...",'
         '"axis":"...", "benefit":"...", "tradeoff":"...", '
-        '"behavior_assumption":"..."}]}. '
+        '"behavior_assumption":"...", '
+        '"palette":[{"name":"paper","hex":"#f2eee5"},{"name":"surface","hex":"#ffffff"},'
+        '{"name":"ink","hex":"#202b29"},{"name":"signal","hex":"#d9482b"}], '
+        '"type":{"display":"Georgia, \'Times New Roman\', serif","body":"ui-sans-serif, system-ui, sans-serif"}}]}. '
+        "Give every direction a palette of 4 to 6 named colors as #rrggbb, ordered background, surface, ink, "
+        "then accents. Use short color names such as paper, ink, signal. Give every direction a font pairing "
+        "of display and body stacks. Use only locally installed system font stacks that end with a generic "
+        "family, such as \"Georgia, 'Times New Roman', serif\", \"ui-sans-serif, system-ui, sans-serif\" or "
+        "\"ui-monospace, Menlo, monospace\". The preview blocks web fonts. "
         "For every behavior assumption, explicitly say it is inferred and editable. "
         "If no behavior assumption applies, say so."
     )
+    live.start(operation_id, "generating", 2400)
     response = await chat_completion(
         config,
         [
             {"role": "system", "content": prompt},
             {"role": "user", "content": user_content},
         ],
-        max_tokens=1600,
+        max_tokens=2400,
         json_schema=DIRECTIONS_FORMAT,
+        on_delta=live.recorder(operation_id),
     )
     raw = response["content"]
     payload = next((item for item in _json_objects(raw) if isinstance(item.get("directions"), list)), None)
@@ -721,28 +805,10 @@ async def _generate_directions(root: Path, config, request_data: dict) -> tuple[
     safe_directions = []
     ids: set[str] = set()
     for card in directions:
-        if not isinstance(card, dict):
-            raise ProviderError("A direction card was incomplete.", raw)
-        direction_id = card.get("id")
-        if not isinstance(direction_id, str) or not re.fullmatch(r"[a-z0-9-]{1,50}", direction_id):
-            raise ProviderError("A direction card had an invalid identifier.", raw)
-        if direction_id in ids:
+        cleaned = _clean_direction(card, raw)
+        if cleaned["id"] in ids:
             raise ProviderError("Direction identifiers must be distinct.", raw)
-        ids.add(direction_id)
-        cleaned = {"id": direction_id}
-        for field in (
-            "title",
-            "thesis",
-            "axis",
-            "benefit",
-            "tradeoff",
-            "behavior_assumption",
-        ):
-            value = card.get(field)
-            if not isinstance(value, str) or not value.strip() or len(value) > 600:
-                raise ProviderError("A direction card was incomplete or too long.", raw)
-            cleaned[field] = value.strip()
-        cleaned["layout"] = "generated"
+        ids.add(cleaned["id"])
         safe_directions.append(cleaned)
     return {"directions": safe_directions}, response["model"]
 
@@ -770,6 +836,15 @@ def _reference_data(root: Path, project: dict) -> dict[str, Any] | None:
     if hashlib.sha256(data).hexdigest() != digest:
         raise ValueError("The saved reference snapshot changed; no result was generated.")
     return {"bytes": data, "media_type": media_type}
+
+
+def _style_guidance(direction: dict) -> str:
+    if not direction.get("palette") and not direction.get("type"):
+        return ""
+    return (
+        "Declare the direction palette as CSS custom properties on :root named --color-<name> and the type "
+        "stacks as --font-display and --font-body. Place the <style> block in <head> before the body.\n"
+    )
 
 
 async def _generate_artifact(
@@ -824,6 +899,7 @@ async def _generate_artifact(
         + "Brief: " + project["brief"] + "\n"
         + "Reference intent: " + intent + "\n"
         + "Selected direction: " + json.dumps(direction, ensure_ascii=False) + "\n"
+        + (_style_guidance(direction) if mode == "prototype" else "")
         + "Uploaded asset manifest (metadata only; binary content is not sent): "
         + json.dumps(public_assets(assets), ensure_ascii=False) + "\n"
     )
@@ -1871,6 +1947,17 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
     @app.get("/api/operations/{operation_id}/draft")
     async def get_operation_draft(operation_id: str, serial: int = 0, offset: int = Query(0, ge=0)):
         return JSONResponse(live.draft(operation_id, serial, offset), headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/operations/{operation_id}/cards")
+    async def get_operation_cards(operation_id: str):
+        found = live.cards(operation_id)
+        cards = []
+        for raw_card in found["cards"]:
+            try:
+                cards.append(_clean_direction(raw_card))
+            except ProviderError:
+                continue
+        return JSONResponse({"active": found["active"], "cards": cards}, headers={"Cache-Control": "no-store"})
 
     @app.get("/api/operations/{operation_id}/partial")
     async def get_operation_partial(operation_id: str, request: Request):

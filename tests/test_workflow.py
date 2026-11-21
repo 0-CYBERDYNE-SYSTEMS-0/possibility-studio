@@ -17,6 +17,7 @@ from studio import app as app_module
 from studio.app import create_app
 from studio.provider import ProviderError, ProviderSettings, chat_completion
 from studio.assets import render_assets, validate_asset
+from studio import progress
 from studio.checks import _format_overflow_error
 from studio.store import connect, json_dump, now
 
@@ -115,6 +116,13 @@ def directions_payload() -> str:
             "benefit": "Many clear ways to begin.",
             "tradeoff": "A dense field takes scanning.",
             "behavior_assumption": "Opening a card is inferred and editable.",
+            "palette": [
+                {"name": "paper", "hex": "#F2EEE5"},
+                {"name": "surface", "hex": "#ffffff"},
+                {"name": "ink", "hex": "#202b29"},
+                {"name": "signal", "hex": "#d9482b"},
+            ],
+            "type": {"display": "Georgia, 'Times New Roman', serif", "body": "ui-sans-serif, system-ui, sans-serif"},
         },
         {
             "id": "margin-index",
@@ -124,6 +132,13 @@ def directions_payload() -> str:
             "benefit": "Details stay easy to compare.",
             "tradeoff": "Strong writing carries more weight.",
             "behavior_assumption": "Expanding an entry is inferred and editable.",
+            "palette": [
+                {"name": "paper", "hex": "#F2EEE5"},
+                {"name": "surface", "hex": "#ffffff"},
+                {"name": "ink", "hex": "#202b29"},
+                {"name": "signal", "hex": "#d9482b"},
+            ],
+            "type": {"display": "Georgia, 'Times New Roman', serif", "body": "ui-sans-serif, system-ui, sans-serif"},
         },
         {
             "id": "signal-ledger",
@@ -133,6 +148,13 @@ def directions_payload() -> str:
             "benefit": "The overview stays focused.",
             "tradeoff": "Visitors open items to see their character.",
             "behavior_assumption": "Opening a note is inferred and editable.",
+            "palette": [
+                {"name": "paper", "hex": "#F2EEE5"},
+                {"name": "surface", "hex": "#ffffff"},
+                {"name": "ink", "hex": "#202b29"},
+                {"name": "signal", "hex": "#d9482b"},
+            ],
+            "type": {"display": "Georgia, 'Times New Roman', serif", "body": "ui-sans-serif, system-ui, sans-serif"},
         },
     ]
     return json.dumps({"directions": cards})
@@ -233,7 +255,7 @@ def test_sample_workflow_refines_immutably_and_reopens_without_generation(client
     assert directions["status"] == "succeeded"
     assert len(directions["result"]["directions"]) == 3
     assert "inferred" in directions["result"]["directions"][0]["behavior_assumption"]
-    assert calls[0]["max_tokens"] == 1600
+    assert calls[0]["max_tokens"] == 2400
     vision_content = calls[0]["messages"][1]["content"]
     assert isinstance(vision_content, list)
     assert any(
@@ -1173,3 +1195,90 @@ def test_failed_suggestions_can_be_requested_again(client, monkeypatch):
     assert client.post(f"/api/revisions/{revision_id}/suggestions", headers=same_origin()).status_code == 202
     assert wait_for_suggestions(client, revision_id)["suggestions_status"] == "ready"
     assert client.post("/api/revisions/missing/suggestions", headers=same_origin()).status_code == 404
+
+
+def direction_card(**changes) -> dict:
+    card = json.loads(directions_payload())["directions"][0]
+    card.update(changes)
+    return card
+
+
+def test_direction_palette_and_type_are_kept_and_normalised():
+    cleaned = app_module._clean_direction(direction_card())
+    assert cleaned["palette"][0] == {"name": "paper", "hex": "#f2eee5"}
+    assert len(cleaned["palette"]) == 4
+    assert cleaned["type"]["display"] == "Georgia, 'Times New Roman', serif"
+
+
+@pytest.mark.parametrize(
+    "palette",
+    [
+        [{"name": "a", "hex": "#12345"}] * 4,
+        [{"name": "a", "hex": "#12345g"}] * 4,
+        [{"name": "a", "hex": "#123456"}] * 3,
+        [{"name": "a", "hex": "#123456"}] * 7,
+        [{"name": "", "hex": "#123456"}] * 4,
+        "red",
+    ],
+)
+def test_invalid_palette_is_omitted_and_the_card_is_kept(palette):
+    cleaned = app_module._clean_direction(direction_card(palette=palette))
+    assert "palette" not in cleaned
+    assert cleaned["title"] == "The Atlas Wall"
+    assert "type" in cleaned
+
+
+def test_font_stack_with_unsafe_characters_omits_type():
+    cleaned = app_module._clean_direction(
+        direction_card(type={"display": "Georgia; background:url(x)", "body": "system-ui, sans-serif"})
+    )
+    assert "type" not in cleaned
+    assert "palette" in cleaned
+
+
+def test_old_direction_without_palette_or_type_still_loads(client):
+    configure_provider(client)
+    project_id = create_project(client)
+    old = {"directions": [{k: v for k, v in c.items() if k not in {"palette", "type"}} | {"layout": "generated"}
+                          for c in json.loads(directions_payload())["directions"]]}
+    with connect(client.app.state.data_dir, immediate=True) as db:
+        db.execute(
+            "INSERT INTO operations (id,project_id,kind,status,idempotency_key,fingerprint,request_json,result_json,created_at,updated_at) "
+            "VALUES ('old-dirs',?,'directions','succeeded','old-dirs-key','old-dirs-fp','{}',?,?,?)",
+            (project_id, json_dump(old), now(), now()),
+        )
+    response = client.get("/api/projects/" + project_id)
+    assert response.status_code == 200
+    assert len(response.json()["latest_directions"]["directions"]) == 3
+    assert "palette" not in response.json()["latest_directions"]["directions"][0]
+
+
+def test_progress_cards_returns_only_complete_cards_and_respects_strings():
+    progress.start("cards-op", "generating", 2400)
+    record = progress.recorder("cards-op")
+    first = {"id": "a", "title": "Brace } and { in text", "note": 'quote \\" and ]'}
+    record('{"directions":[' + json.dumps(first) + ', {"id":"b","title":"half')
+    try:
+        found = progress.cards("cards-op")
+        assert found == {"active": True, "cards": [first]}
+        record('"}]}')
+        assert [c["id"] for c in progress.cards("cards-op")["cards"]] == ["a", "b"]
+    finally:
+        progress.finish("cards-op")
+    assert progress.cards("cards-op") == {"active": False, "cards": []}
+
+
+def test_cards_endpoint_returns_only_validated_cards(client):
+    progress.start("cards-api", "generating", 2400)
+    try:
+        good = direction_card(palette=[{"name": "a", "hex": "#ABCDEF"}] * 4)
+        progress.recorder("cards-api")(
+            '{"directions":[' + json.dumps(good) + ',{"id":"Bad Id","title":"x"},{"id":"half"'
+        )
+        body = client.get("/api/operations/cards-api/cards").json()
+    finally:
+        progress.finish("cards-api")
+    assert body["active"] is True
+    assert [c["id"] for c in body["cards"]] == ["atlas-wall"]
+    assert body["cards"][0]["palette"][0]["hex"] == "#abcdef"
+    assert client.get("/api/operations/cards-api/cards").json() == {"active": False, "cards": []}
