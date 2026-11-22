@@ -27,4 +27,4 @@ line-length = 100
 include = ["studio*"]
 
 [tool.setuptools.package-data]
-studio = ["static/*", "static/vendor/*"]
+studio = ["static/*", "static/vendor/*", "skill_files/*"]

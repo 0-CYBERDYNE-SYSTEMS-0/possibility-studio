@@ -31,7 +31,7 @@ from .assets import (
     render_assets,
     validate_asset,
 )
-from .checks import browser_check
+from .checks import browser_check, screenshot_page
 from .provider import (
     PROVIDER_PRESETS,
     ProviderError,
@@ -40,6 +40,7 @@ from .provider import (
     settings as provider_settings,
     validate_settings,
 )
+from . import skills as skill_tools
 from .store import connect, data_path, init_db, json_dump, json_load, mark_unfinished_interrupted, now
 
 
@@ -177,6 +178,17 @@ class RefinementTarget(BaseModel):
 class RefinementInput(BaseModel):
     instruction: str = Field(min_length=1, max_length=MAX_INSTRUCTION_LENGTH)
     targets: list[RefinementTarget] = Field(default_factory=list, max_length=5)
+
+
+class SkillInput(BaseModel):
+    include_reference: bool = False
+    include_screenshot: bool = False
+    include_lineage: bool = False
+    focus: str = Field(default="", max_length=MAX_STEER_LENGTH)
+
+
+class SkillEditInput(BaseModel):
+    skill_md: str = Field(min_length=1, max_length=60000)
 
 
 class SettingsInput(BaseModel):
@@ -491,6 +503,20 @@ async def _run_operation(app: FastAPI, operation_id: str) -> None:
                     source_html=outcome["source_html"],
                 )
                 _launch_suggestions(app, revision_id)
+                return
+            if kind == "skill":
+                skill_id, model_name = await _generate_skill(
+                    root, config, operation_id, request_data
+                )
+                with connect(root, immediate=True) as db:
+                    db.execute(
+                        """
+                        UPDATE operations
+                        SET status = 'succeeded', stage=NULL, result_json = ?, model = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (json_dump({"skill_id": skill_id}), model_name, _now_stamp(), operation_id),
+                    )
                 return
             raise RuntimeError("Unknown operation type.")
     except asyncio.CancelledError:
@@ -811,6 +837,159 @@ async def _generate_directions(root: Path, config, request_data: dict, operation
         ids.add(cleaned["id"])
         safe_directions.append(cleaned)
     return {"directions": safe_directions}, response["model"]
+
+
+def _revision_lineage(root: Path, revision: dict) -> list[dict]:
+    chain, seen, current = [], set(), revision
+    while current and current["id"] not in seen:
+        seen.add(current["id"])
+        chain.append(current)
+        parent_id = current["parent_revision_id"]
+        current = _get_revision(root, parent_id) if parent_id else None
+    return list(reversed(chain))
+
+
+def _skill_secret_markers(root: Path, config) -> list[str]:
+    return skill_tools.secret_markers(config.api_key, config.provider_url, root)
+
+
+async def _generate_skill(root: Path, config, operation_id: str, request_data: dict) -> tuple[str, str]:
+    revision = _get_revision(root, request_data["revision_id"])
+    project = _get_project(root, revision["project_id"]) if revision else None
+    if not revision or not project:
+        raise RuntimeError("The saved project or revision could not be found.")
+    direction = json_load(_alternative_direction(root, revision["alternative_id"])) or {}
+    lineage = _revision_lineage(root, revision)
+    instructions = [item["instruction"].strip() for item in lineage if item["instruction"].strip()]
+    source = revision["source_html"]
+    analysis = skill_tools.analyze_source(source)
+    prompt_source = source
+    if len(prompt_source) > MAX_SUGGEST_SOURCE:
+        prompt_source = source[:80_000] + "\n<!-- middle of the source omitted -->\n" + source[-40_000:]
+    focus = (request_data.get("focus") or "").strip()
+    user_text = (
+        "Project title: " + project["title"] + "\n"
+        + "Brief: " + project["brief"] + "\n"
+        + "Chosen direction: " + json.dumps(
+            {key: direction[key] for key in ("title", "thesis", "axis", "palette", "type") if key in direction},
+            ensure_ascii=False,
+        ) + "\n"
+        + "Instructions in order (the first built the page, each later one corrected the previous version): "
+        + json.dumps(instructions, ensure_ascii=False) + "\n"
+        + "Requirement report: " + json.dumps(json_load(revision["requirements_json"]) or [], ensure_ascii=False) + "\n"
+        + "Assumptions: " + json.dumps(json_load(revision["assumptions_json"]) or [], ensure_ascii=False) + "\n"
+        + "Measured from the final source: " + json.dumps(analysis, ensure_ascii=False) + "\n"
+        + ("Focus the skill on: " + focus + "\n" if focus else "")
+        + "Final source:\n" + prompt_source
+    )
+    prompt = (
+        "You distill a successful creative session into a reusable skill. The skill teaches another agent "
+        "to make NEW pieces in the same style for ANY subject. Capture the subject-specific content "
+        "(subject, data, copy, imagery) as variables. Capture the style, structure and technique as steps and "
+        "decisions. Each later user instruction is a correction of what went wrong, so turn it into a step, "
+        "a decision or a don't. The reader is a weaker model that follows text literally. Write steps in order, "
+        "concrete, and say what the reader should see after each one. The output of the skill is one standalone "
+        "HTML file with inline CSS and JS. It uses no network and no external fonts, only system font stacks. "
+        "Three.js may be used only if the environment supplies it. NEVER include the finished page or large "
+        "parts of it. Snippets have at most 40 lines and only cover parts the reader cannot get right otherwise. "
+        "Use kebab-case for the name. The description says what the skill makes and when to use it. "
+        "Return only one JSON object shaped as "
+        '{"name":"...","description":"...","goal":"...","variables":[{"name":"...","meaning":"...","example":"..."}],'
+        '"done_means":["..."],"steps":[{"do":"...","expect":"...","if_not":"..."}],'
+        '"decisions":[{"choice":"...","reason":"..."}],"donts":[{"avoid":"...","because":"..."}],'
+        '"verify":["..."],"snippets":[{"purpose":"...","language":"css","code":"..."}]}. '
+        "Use 2 to 8 variables, 4 to 10 done_means, 4 to 14 steps, 3 to 12 decisions, 2 to 12 donts, "
+        "1 to 6 verify items and 0 to 3 snippets. Keep every text field under 600 characters."
+        + (" Emphasize this focus: " + focus if focus else "")
+    )
+    skill_tokens = min(config.code_max_tokens, 32000)
+    live.start(operation_id, "generating", skill_tokens)
+    response = await chat_completion(
+        config,
+        [{"role": "system", "content": prompt}, {"role": "user", "content": user_text}],
+        max_tokens=skill_tokens,
+        json_schema=skill_tools.SKILL_FORMAT,
+        on_delta=live.recorder(operation_id),
+    )
+    raw = response["content"]
+    payload = next((item for item in _json_objects(raw) if isinstance(item.get("steps"), list)), None)
+    if payload is None:
+        raise ProviderError("The provider did not return valid skill JSON.", raw)
+    data = skill_tools.clean_skill(payload, str(direction.get("title", "")), raw)
+    options = {
+        "include_reference": bool(request_data.get("include_reference")),
+        "include_screenshot": bool(request_data.get("include_screenshot")),
+        "include_lineage": bool(request_data.get("include_lineage")),
+        "focus": focus,
+    }
+    skill_md = skill_tools.render_skill_md(data, analysis, options)
+    markers = _skill_secret_markers(root, config)
+    if skill_tools.has_secret(skill_md, markers):
+        raise ProviderError(skill_tools.SECRET_MESSAGE, raw)
+    if skill_tools.leaks_source(skill_md, source):
+        raise ProviderError(skill_tools.LEAK_MESSAGE, raw)
+
+    _set_operation_stage(root, operation_id, "saving")
+    skill_id = str(uuid.uuid4())
+    files: dict[str, Any] = {
+        "references/tokens.md": {
+            "kind": "text",
+            "text": skill_tools.scrub_secret_lines(skill_tools.render_tokens_md(analysis, direction), markers),
+        },
+        "scripts/check_page.py": {
+            "kind": "text",
+            "text": (Path(__file__).parent / "skill_files" / "check_page.py").read_text(encoding="utf-8"),
+        },
+    }
+    if options["include_lineage"]:
+        files["references/lineage.md"] = {
+            "kind": "text",
+            "text": skill_tools.scrub_secret_lines(
+                skill_tools.render_lineage_md(project["brief"], instructions), markers
+            ),
+        }
+    if options["include_reference"] and revision["reference_path"]:
+        if _reference_data(root, revision):
+            files["assets/reference" + IMAGE_TYPES[revision["reference_type"]][0]] = {
+                "kind": "file",
+                "path": revision["reference_path"],
+                "media_type": revision["reference_type"],
+            }
+    if options["include_screenshot"]:
+        revision_assets = json_load(revision["assets_json"]) or []
+        requirements = json_load(revision["requirements_json"]) or []
+        page = preview_html(
+            render_assets(
+                root,
+                source,
+                revision_assets,
+                vendor_path=STATIC_DIR / "vendor" / "studio-three.js",
+                needs_asset=any(item.get("status") == "needs_asset" for item in requirements),
+            )
+        )
+        image, reason = await screenshot_page(page)
+        if image:
+            relative = "skills/" + skill_id + "/final.png"
+            target = root / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(image)
+            files["assets/final.png"] = {"kind": "file", "path": relative, "media_type": "image/png"}
+        else:
+            options["screenshot_skipped"] = reason or "Screenshot unavailable."
+    with connect(root, immediate=True) as db:
+        db.execute(
+            """
+            INSERT INTO skills (
+                id, project_id, revision_id, parent_skill_id, operation_id, name, skill_md,
+                files_json, options_json, model, created_at
+            ) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                skill_id, revision["project_id"], revision["id"], operation_id, data["name"], skill_md,
+                json_dump(files), json_dump(options), response["model"], _now_stamp(),
+            ),
+        )
+    return skill_id, response["model"]
 
 
 def _reference_data(root: Path, project: dict) -> dict[str, Any] | None:
@@ -1935,6 +2114,134 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
         if not duplicate:
             _launch(request.app, operation_id)
         return {"operation_id": operation_id, "status": "existing" if duplicate else "queued"}
+
+    @app.post("/api/revisions/{revision_id}/skill", status_code=202)
+    async def create_skill(
+        revision_id: str,
+        body: SkillInput,
+        request: Request,
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ):
+        root = request.app.state.data_dir
+        revision = _get_revision(root, revision_id)
+        if not revision:
+            raise HTTPException(404, "Revision not found.")
+        key = _validate_idempotency_key(idempotency_key)
+        request_data = {
+            "revision_id": revision_id,
+            "include_reference": body.include_reference,
+            "include_screenshot": body.include_screenshot,
+            "include_lineage": body.include_lineage,
+            "focus": body.focus.strip(),
+        }
+        fingerprint = _fingerprint(revision["project_id"], "skill", request_data)
+        with connect(root, immediate=True) as db:
+            operation_id, duplicate = _create_operation(
+                db,
+                operation_id=str(uuid.uuid4()),
+                idempotency_key=key,
+                fingerprint=fingerprint,
+                project_id=revision["project_id"],
+                alternative_id=None,
+                kind="skill",
+                request_data=request_data,
+            )
+        if not duplicate:
+            _launch(request.app, operation_id)
+        return {"operation_id": operation_id, "status": "existing" if duplicate else "queued"}
+
+    def _get_skill(root: Path, skill_id: str) -> dict[str, Any]:
+        with connect(root) as db:
+            row = db.execute("SELECT * FROM skills WHERE id = ?", (skill_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Skill not found.")
+        return dict(row)
+
+    @app.get("/api/skills/{skill_id}")
+    async def get_skill(skill_id: str, request: Request):
+        skill = _get_skill(request.app.state.data_dir, skill_id)
+        files = json_load(skill["files_json"]) or {}
+        sizes = [{"path": "SKILL.md", "size": len(skill["skill_md"].encode("utf-8"))}]
+        for path, entry in files.items():
+            if entry["kind"] == "text":
+                size = len(entry["text"].encode("utf-8"))
+            else:
+                try:
+                    size = (request.app.state.data_dir / entry["path"]).stat().st_size
+                except OSError:
+                    size = 0
+            sizes.append({"path": path, "size": size})
+        return {
+            "id": skill["id"],
+            "revision_id": skill["revision_id"],
+            "parent_skill_id": skill["parent_skill_id"],
+            "name": skill["name"],
+            "skill_md": skill["skill_md"],
+            "files": sizes,
+            "options": json_load(skill["options_json"]) or {},
+            "model": skill["model"],
+            "created_at": skill["created_at"],
+        }
+
+    @app.get("/api/revisions/{revision_id}/skills")
+    async def list_revision_skills(revision_id: str, request: Request):
+        root = request.app.state.data_dir
+        if not _get_revision(root, revision_id):
+            raise HTTPException(404, "Revision not found.")
+        with connect(root) as db:
+            rows = db.execute(
+                "SELECT id,name,created_at,parent_skill_id FROM skills WHERE revision_id=? "
+                "ORDER BY created_at DESC,id",
+                (revision_id,),
+            ).fetchall()
+        return {"skills": [dict(row) for row in rows]}
+
+    @app.get("/api/skills/{skill_id}/bundle")
+    async def download_skill_bundle(skill_id: str, request: Request):
+        root = request.app.state.data_dir
+        skill = _get_skill(root, skill_id)
+        try:
+            archive = skill_tools.build_zip(
+                root, skill["name"], skill["skill_md"], json_load(skill["files_json"]) or {}
+            )
+        except (OSError, ValueError):
+            raise HTTPException(409, "A saved bundle file is missing or invalid.")
+        return Response(
+            archive,
+            media_type="application/zip",
+            headers={
+                "Content-Disposition": 'attachment; filename="' + skill["name"] + '.zip"',
+                "Cache-Control": "no-store",
+            },
+        )
+
+    @app.post("/api/skills/{skill_id}/edit")
+    async def edit_skill(skill_id: str, body: SkillEditInput, request: Request):
+        root = request.app.state.data_dir
+        skill = _get_skill(root, skill_id)
+        if not body.skill_md.startswith("---\nname: "):
+            raise HTTPException(422, "SKILL.md must start with the name frontmatter.")
+        config = provider_settings(root)
+        if skill_tools.has_secret(body.skill_md, _skill_secret_markers(root, config)):
+            raise HTTPException(422, skill_tools.SECRET_MESSAGE)
+        revision = _get_revision(root, skill["revision_id"])
+        if revision and skill_tools.leaks_source(body.skill_md, revision["source_html"]):
+            raise HTTPException(422, skill_tools.LEAK_MESSAGE)
+        new_id = str(uuid.uuid4())
+        with connect(root, immediate=True) as db:
+            db.execute(
+                """
+                INSERT INTO skills (
+                    id, project_id, revision_id, parent_skill_id, operation_id, name, skill_md,
+                    files_json, options_json, model, created_at
+                ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    new_id, skill["project_id"], skill["revision_id"], skill_id, skill["name"],
+                    body.skill_md, skill["files_json"], skill["options_json"], skill["model"], _now_stamp(),
+                ),
+            )
+        return {"skill_id": new_id}
 
     @app.get("/api/operations/{operation_id}")
     async def get_operation(operation_id: str, request: Request):

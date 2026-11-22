@@ -125,6 +125,21 @@ def init_db(root: Path) -> None:
             );
             CREATE INDEX IF NOT EXISTS asset_project_created
                 ON assets(project_id, created_at DESC);
+            CREATE TABLE IF NOT EXISTS skills (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES projects(id),
+                revision_id TEXT NOT NULL REFERENCES revisions(id),
+                parent_skill_id TEXT REFERENCES skills(id),
+                operation_id TEXT REFERENCES operations(id),
+                name TEXT NOT NULL,
+                skill_md TEXT NOT NULL,
+                files_json TEXT NOT NULL,
+                options_json TEXT NOT NULL,
+                model TEXT,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS skill_revision_created
+                ON skills(revision_id, created_at DESC);
             """
         )
         operation_columns = {

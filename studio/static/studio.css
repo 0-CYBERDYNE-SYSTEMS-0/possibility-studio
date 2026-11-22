@@ -754,3 +754,8 @@ body[data-view="shape"] .board-panel:not([hidden]) { flex: 1; min-height: 0; ove
 @keyframes board-write { from { transform: translateX(-100%); } to { transform: translateX(250%); } }
 @keyframes board-bar { from { background-position: -50% 0; } to { background-position: 150% 0; } }
 .board-diff { margin: 0 0 10px; padding: 6px 10px; border-left: 2px solid var(--green); background: var(--paper-bright); color: var(--ink-soft); font-size: 11px; animation: board-pop .45s ease both; }
+.skill-dialog { width: min(760px, calc(100vw - 28px)); }
+.skill-result { margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--line); animation: board-pop .45s ease both; }
+.skill-files { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 12px; padding: 0; list-style: none; }
+.skill-files li { padding: 3px 8px; border: 1px solid var(--line); background: var(--paper-bright); font: 10px ui-monospace, Menlo, monospace; color: var(--ink-soft); }
+.skill-md { width: 100%; min-height: 340px; padding: 10px; border: 1px solid var(--line); background: var(--code-bg); color: #e7e3d8; font: 11px/1.5 ui-monospace, Menlo, monospace; resize: vertical; }

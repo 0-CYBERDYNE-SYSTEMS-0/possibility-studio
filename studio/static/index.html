@@ -152,6 +152,7 @@
               <button class="source-tab" id="inspect-toggle" type="button" aria-pressed="false">Point at a part</button>
               <button class="source-tab fullscreen-button" id="fullscreen-button" type="button">Fullscreen</button>
               <button class="source-tab" id="open-details" type="button">Details</button>
+              <button class="source-tab" id="export-skill" type="button">Export skill</button>
               <a class="button-export" id="export-link" href="#" download>Export HTML <span aria-hidden="true">↓</span></a>
             </div>
           </div>
@@ -241,6 +242,40 @@
           <button class="button-primary" type="submit">Save settings <span aria-hidden="true">↗</span></button>
         </div>
       </form>
+    </div>
+  </dialog>
+
+<dialog class="settings-dialog skill-dialog" id="skill-dialog" data-component="skill-export" aria-labelledby="skill-title">
+    <form method="dialog" class="dialog-chrome"><button class="dialog-close" aria-label="Close skill export">×</button></form>
+    <div class="settings-content">
+      <p class="overline">Export</p>
+      <h2 id="skill-title">Export as skill</h2>
+      <p class="settings-description">Turns this version and the edits that led to it into a skill. An agent, or this studio later, can follow it to make new pieces in the same style for a different subject.</p>
+      <form id="skill-form">
+        <label class="field-label" for="skill-focus">What should the skill focus on? <span>Optional</span></label>
+        <textarea id="skill-focus" class="grow" rows="2" maxlength="1000" placeholder="For example: the 3D card build and the letterpress finish, not the copy"></textarea>
+        <h3 class="settings-group">Include</h3>
+        <label class="checkbox-line"><input id="skill-lineage" type="checkbox"><span><b>My brief and edit notes</b><small>Adds references/lineage.md with your own words. Links are removed.</small></span></label>
+        <label class="checkbox-line"><input id="skill-reference" type="checkbox"><span><b>Reference image</b><small>Adds the image you attached to this study.</small></span></label>
+        <label class="checkbox-line"><input id="skill-screenshot" type="checkbox"><span><b>Screenshot of this version</b><small>Rendered in a headless browser at 1280 × 800.</small></span></label>
+        <p class="settings-error" id="skill-error" role="alert" hidden></p>
+        <div class="settings-actions">
+          <span class="field-hint" id="skill-earlier"></span>
+          <button class="button-primary" type="submit">Write skill <span aria-hidden="true">↗</span></button>
+        </div>
+      </form>
+      <section class="skill-result" id="skill-result" hidden>
+        <h3 class="settings-group" id="skill-name"></h3>
+        <p class="field-hint">Untested recipe. Edit SKILL.md below if you want, save, then download the bundle.</p>
+        <ul class="skill-files" id="skill-files"></ul>
+        <label class="field-label" for="skill-md">SKILL.md</label>
+        <textarea id="skill-md" class="skill-md" spellcheck="false"></textarea>
+        <p class="settings-error" id="skill-edit-error" role="alert" hidden></p>
+        <div class="settings-actions">
+          <button type="button" class="button-text" id="skill-save">Save edits as a new version</button>
+          <a class="button-export" id="skill-download" href="#" download>Download bundle <span aria-hidden="true">↓</span></a>
+        </div>
+      </section>
     </div>
   </dialog>
 

@@ -134,6 +134,36 @@ async def _check_in_chromium(async_playwright, source: str, errors: list[str]) -
                 pass
 
 
+async def screenshot_page(source: str) -> tuple[bytes | None, str | None]:
+    try:
+        from playwright.async_api import async_playwright
+    except ImportError:
+        return None, "Playwright is not installed."
+    try:
+        return await asyncio.wait_for(_shoot(async_playwright, source), timeout=25), None
+    except Exception as exc:
+        return None, "Screenshot unavailable: " + str(exc)[:250]
+
+
+async def _shoot(async_playwright, source: str) -> bytes:
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch(headless=True)
+        try:
+            context = await browser.new_context(viewport={"width": 1280, "height": 800})
+            async def block_network(route):
+                await route.abort()
+            await context.route("**/*", block_network)
+            page = await context.new_page()
+            await page.set_content(source, wait_until="load", timeout=8000)
+            await page.wait_for_timeout(600)
+            return await page.screenshot(type="png")
+        finally:
+            try:
+                await asyncio.wait_for(browser.close(), timeout=3)
+            except Exception:
+                pass
+
+
 def _instrument_webgl(source: str) -> str:
     script = """<script>(() => {
       const original = HTMLCanvasElement.prototype.getContext;

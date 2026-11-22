@@ -218,12 +218,12 @@
       saving: isDirections ? "Saving directions" : "Saving prototype and report",
     };
     const runningTitle = stageLabels[operation.stage] || (isDirections ? "Generating directions" : "Generating prototype code");
-    const title = operation.status === "queued" ? `Queued · ${subject}`
+    let title = operation.status === "queued" ? `Queued · ${subject}`
       : operation.status === "running" ? runningTitle
         : operation.status === "succeeded" ? (isDirections ? "Directions ready" : "Prototype ready")
           : operation.status === "interrupted" ? (isDirections ? "Directions interrupted" : "Prototype interrupted")
             : (isDirections ? "Directions failed" : "Prototype failed");
-    const detail = operation.status === "queued" ? "Waiting for the studio to begin."
+    let detail = operation.status === "queued" ? "Waiting for the studio to begin."
       : operation.status === "running" ? operation.stage === "checking"
         ? "Recording browser observations for this version."
         : operation.stage === "repairing" ? "Applying at most one targeted repair."
@@ -232,6 +232,11 @@
         : operation.status === "succeeded" ? "Saved to exploration history."
           : operation.status === "interrupted" ? "The operation stopped when the studio restarted."
             : operation.error || "The operation stopped before a result was saved.";
+    if (operation.kind === "skill") {
+      title = { queued: "Queued · skill", running: "Writing the skill", succeeded: "Skill ready", interrupted: "Skill interrupted" }[operation.status] || "Skill failed";
+      if (operation.status === "running") detail = operation.stage === "saving" ? "Packing the bundle." : "Distilling this version and its edits into steps and checks.";
+      else if (operation.status === "succeeded") detail = "Saved with this version.";
+    }
     setActivity({
       key: "operation:" + projectId + ":" + operation.id,
       status: operation.status === "succeeded" ? "ready" : operation.status,
@@ -351,7 +356,7 @@
 
   function updateBuildView(operation) {
     if (operation.kind === "directions") updateDirectionStream(operation);
-    if (operation.kind === "directions" || operation.status !== "running") {
+    if (operation.kind === "directions" || operation.kind === "skill" || operation.status !== "running") {
       if (state.build && state.build.board && state.build.id === operation.id && operation.status !== "queued") {
         state.board.stop(operation.status === "succeeded" ? "done" : "failed");
       }
@@ -1254,7 +1259,7 @@
     setActivity({
       key: "submission:" + projectId + ":" + hashText(slot),
       status: "submitting",
-      title: isDirections ? "Submitting directions request" : "Submitting prototype request",
+      title: isDirections ? "Submitting directions request" : kind === "skill" ? "Submitting skill request" : "Submitting prototype request",
       detail: "Saving the request before generation starts.",
     }, epoch);
     setBusy(true, epoch);
@@ -1365,7 +1370,7 @@
         }, epoch);
       }
       setBusy(true, epoch);
-      setBanner("Working on your " + (kind === "directions" ? "directions" : "prototype") + "…", false, true, epoch);
+      setBanner("Working on your " + (kind === "directions" ? "directions" : kind === "skill" ? "skill" : "prototype") + "…", false, true, epoch);
       let latestOperation = null;
       for (;;) {
         try {
@@ -1376,7 +1381,7 @@
           latestOperation = operation;
           setOperationActivity(operation, projectId, epoch);
           if (["queued", "running"].includes(operation.status)) {
-            setBanner(operation.status === "queued" ? "Waiting for the studio to begin…" : "Working on your " + (kind === "directions" ? "directions" : "prototype") + "…", false, true, epoch);
+            setBanner(operation.status === "queued" ? "Waiting for the studio to begin…" : "Working on your " + (kind === "directions" ? "directions" : kind === "skill" ? "skill" : "prototype") + "…", false, true, epoch);
             await delay(900);
             if (!isCurrent()) return null;
             continue;
@@ -1395,7 +1400,12 @@
             await reloadProjectAfterOperation(projectId, epoch);
             return operation;
           }
-          setBanner(kind === "directions" ? "Three directions are saved. Choose one to make it runnable." : "A new version is saved in exploration history.", false, false, epoch);
+          setBanner(kind === "directions" ? "Three directions are saved. Choose one to make it runnable."
+            : kind === "skill" ? "The skill is saved with this version." : "A new version is saved in exploration history.", false, false, epoch);
+          if (kind === "skill" && operation.result && operation.result.skill_id) {
+            openSkill(operation.result.skill_id);
+            return operation;
+          }
           await reloadProjectAfterOperation(projectId, epoch);
           if (!isCurrent()) return operation;
           if (kind !== "directions" && operation.result && operation.result.revision_id) {
@@ -1840,6 +1850,94 @@
     apply();
   }
 
+  function setupSkillExport() {
+    const dialog = $("#skill-dialog");
+    $("#export-skill").addEventListener("click", openSkillExport);
+    $("#skill-form").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const revisionId = state.activeRevisionId;
+      if (!revisionId) return;
+      const body = {
+        include_lineage: $("#skill-lineage").checked,
+        include_reference: $("#skill-reference").checked,
+        include_screenshot: $("#skill-screenshot").checked,
+        focus: $("#skill-focus").value.trim(),
+      };
+      dialog.close();
+      await startRequest({
+        path: "/api/revisions/" + encodeURIComponent(revisionId) + "/skill",
+        body,
+        slot: state.projectId + ":skill:" + revisionId + ":" + hashText(JSON.stringify(body)),
+        kind: "skill",
+      });
+    });
+    $("#skill-save").addEventListener("click", saveSkillEdit);
+    dialog.addEventListener("click", (event) => {
+      if (event.target === dialog) dialog.close();
+    });
+  }
+
+  async function openSkillExport() {
+    const revisionId = state.activeRevisionId;
+    if (!revisionId) return;
+    $("#skill-form").hidden = false;
+    $("#skill-result").hidden = true;
+    $("#skill-error").hidden = true;
+    for (const id of ["skill-lineage", "skill-reference", "skill-screenshot"]) $("#" + id).checked = false;
+    $("#skill-reference").disabled = !(state.project && state.project.reference_url);
+    const earlier = $("#skill-earlier");
+    earlier.replaceChildren();
+    $("#skill-dialog").showModal();
+    try {
+      const list = await api("/api/revisions/" + encodeURIComponent(revisionId) + "/skills");
+      if (state.activeRevisionId !== revisionId || !list.skills.length) return;
+      earlier.append(makeButton("button-text", "Open the last skill (" + list.skills[0].name + ")", () => openSkill(list.skills[0].id)));
+    } catch {
+      // The earlier-skill shortcut is optional.
+    }
+  }
+
+  async function openSkill(skillId) {
+    try {
+      const skill = await api("/api/skills/" + encodeURIComponent(skillId));
+      state.skill = skill;
+      $("#skill-form").hidden = true;
+      $("#skill-result").hidden = false;
+      $("#skill-edit-error").hidden = true;
+      $("#skill-name").textContent = skill.name;
+      const files = skill.files.some((item) => item.path === "SKILL.md")
+        ? skill.files : [{ path: "SKILL.md", size: skill.skill_md.length }, ...skill.files];
+      $("#skill-files").replaceChildren(...files.map((item) => {
+        const entry = document.createElement("li");
+        entry.textContent = item.path + " · " + formatFileSize(item.size);
+        return entry;
+      }));
+      $("#skill-md").value = skill.skill_md;
+      $("#skill-download").href = "/api/skills/" + encodeURIComponent(skill.id) + "/bundle";
+      if (!$("#skill-dialog").open) $("#skill-dialog").showModal();
+    } catch (error) {
+      showToast(error.message);
+    }
+  }
+
+  async function saveSkillEdit() {
+    if (!state.skill) return;
+    const errorBox = $("#skill-edit-error");
+    errorBox.hidden = true;
+    try {
+      const result = await api("/api/skills/" + encodeURIComponent(state.skill.id) + "/edit", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ skill_md: $("#skill-md").value }),
+      });
+      await openSkill(result.skill_id);
+      showToast("Saved as a new skill version.");
+    } catch (error) {
+      errorBox.textContent = error.message;
+      errorBox.hidden = false;
+    }
+  }
+
   function setupInspector() {
     const toggle = $("#inspect-toggle");
     let inspecting = false;
@@ -1976,6 +2074,7 @@
     setupFields();
     setupInspector();
     setupZoom();
+    setupSkillExport();
     setupBuildView();
     state.board = window.StudioBoard.create($("#board-panel"));
     window.addEventListener("resize", () => state.board.refit());
