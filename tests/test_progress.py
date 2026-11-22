@@ -76,6 +76,21 @@ def test_snapshot_counts_tokens_and_reasoning():
     progress.finish("snap")
 
 
+def test_thinking_keeps_reasoning_text_apart_from_the_draft():
+    progress.start("think", "generating", 1000)
+    record = progress.recorder("think")
+    record("Plan the hero ", reasoning=True)
+    record('{"html":"<p>')
+    record("then the log.", reasoning=True)
+    first = progress.thinking("think", 0, 0)
+    assert first["text"] == "Plan the hero then the log." and first["active"] is True
+    assert progress.thinking("think", first["serial"], 14)["text"] == "then the log."
+    assert progress.draft("think", first["serial"], 0)["text"] == "<p>"
+    assert progress.snapshot("think")["reasoning_chunks"] == 2
+    progress.finish("think")
+    assert progress.thinking("think", 0, 0)["active"] is False
+
+
 def test_stream_collects_content_and_reports_deltas(monkeypatch):
     seen: list[tuple[str, bool]] = []
 
@@ -92,7 +107,7 @@ def test_stream_collects_content_and_reports_deltas(monkeypatch):
         )
     )
     assert result["content"] == "Hello"
-    assert seen == [("Hel", False), ("", True), ("lo", False)]
+    assert seen == [("Hel", False), ("think", True), ("lo", False)]
 
 
 def test_stream_keeps_partial_text_when_the_output_limit_is_hit(monkeypatch):

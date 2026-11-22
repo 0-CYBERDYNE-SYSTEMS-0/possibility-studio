@@ -331,6 +331,24 @@
     }
   }
 
+  async function pullBuildThinking(build) {
+    if (build.thinkFetching) return;
+    build.thinkFetching = true;
+    try {
+      const data = await api("/api/operations/" + encodeURIComponent(build.id)
+        + "/thinking?serial=" + build.thinkSerial + "&offset=" + build.thinking.length);
+      if (state.build !== build || !data.active) return;
+      if (data.serial !== build.thinkSerial || data.offset === 0) build.thinking = "";
+      build.thinkSerial = data.serial;
+      build.thinking += data.text;
+      state.board.updateThinking(build.thinking);
+    } catch {
+      // The reasoning feed is optional. The next poll tries again.
+    } finally {
+      build.thinkFetching = false;
+    }
+  }
+
   function updateBuildView(operation) {
     if (operation.kind === "directions") updateDirectionStream(operation);
     if (operation.kind === "directions" || operation.status !== "running") {
@@ -342,7 +360,7 @@
     }
     if (!state.build || state.build.id !== operation.id) {
       resetBuildView();
-      state.build = { id: operation.id, acc: {}, current: null, since: 0, serial: 0, code: "", fetching: false, lastPreview: 0, board: operation.kind === "prototype" };
+      state.build = { id: operation.id, acc: {}, current: null, since: 0, serial: 0, code: "", fetching: false, lastPreview: 0, board: operation.kind === "prototype", thinking: "", thinkSerial: 0, thinkFetching: false };
       if (state.build.board) startBoard(operation);
     }
     const build = state.build;
@@ -365,6 +383,7 @@
       state.board.setProgress(operation.progress);
     }
     if (($("#build-watch").open || build.board) && operation.progress) pullBuildDraft(build);
+    if (build.board && operation.progress && operation.progress.reasoning_chunks > 0) pullBuildThinking(build);
   }
 
   function boardMeta(alternativeId) {

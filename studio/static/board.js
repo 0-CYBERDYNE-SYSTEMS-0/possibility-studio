@@ -16,6 +16,9 @@
   ];
   const WRAPPER_NAME = /^app$|(^|-)(layout|shell|page|main|wrapper|container|content)$/i;
   const ANALYZE_MS = 1200;
+  const PAGE_MS = 3000;
+  const THINK_MS = 700;
+  const THINK_CHARS = 6000;
   const LIVE_TILE_MS = 2500;
 
   function node(tag, className, text) {
@@ -122,7 +125,20 @@
     return ids;
   }
 
-  function tileDocument(doc, element, styleText) {
+  function stripRuntime(root, out) {
+    for (const script of root.querySelectorAll("script")) script.remove();
+    for (const media of root.querySelectorAll("img, video, audio, iframe, object, embed")) {
+      const source = media.getAttribute("src") || "";
+      if (media.tagName === "IMG" && source.startsWith("data:")) continue;
+      const stand = out.createElement("div");
+      stand.textContent = media.tagName.toLowerCase() + " · loads after the build";
+      stand.setAttribute("style", "display:grid;place-items:center;min-height:120px;width:100%;height:100%;"
+        + "border:1px dashed #9a9a90;background:#efede6;color:#5f6962;font:12px system-ui,sans-serif");
+      media.replaceWith(stand);
+    }
+  }
+
+  function shellDocument(doc, styleText) {
     const out = document.implementation.createHTMLDocument("");
     for (const attr of doc.documentElement.attributes) out.documentElement.setAttribute(attr.name, attr.value);
     for (const attr of doc.body.attributes) out.body.setAttribute(attr.name, attr.value);
@@ -132,6 +148,18 @@
     const style = out.createElement("style");
     style.textContent = styleText;
     out.head.append(meta, style);
+    return out;
+  }
+
+  function pageDocument(doc, styleText) {
+    const out = shellDocument(doc, styleText);
+    for (const child of doc.body.childNodes) out.body.append(out.importNode(child, true));
+    stripRuntime(out.body, out);
+    return "<!doctype html>" + out.documentElement.outerHTML;
+  }
+
+  function tileDocument(doc, element, styleText) {
+    const out = shellDocument(doc, styleText);
     let parent = out.body;
     const chain = [];
     for (let up = element.parentElement; up && up !== doc.body; up = up.parentElement) chain.unshift(up);
@@ -144,16 +172,7 @@
     clone.setAttribute("data-board-target", "");
     clone.removeAttribute("hidden");
     if (clone.tagName === "DIALOG") clone.setAttribute("open", "");
-    for (const script of clone.querySelectorAll("script")) script.remove();
-    for (const media of clone.querySelectorAll("img, video, audio, iframe, object, embed")) {
-      const source = media.getAttribute("src") || "";
-      if (media.tagName === "IMG" && source.startsWith("data:")) continue;
-      const stand = out.createElement("div");
-      stand.textContent = media.tagName.toLowerCase() + " · loads after the build";
-      stand.setAttribute("style", "display:grid;place-items:center;min-height:120px;width:100%;height:100%;"
-        + "border:1px dashed #9a9a90;background:#efede6;color:#5f6962;font:12px system-ui,sans-serif");
-      media.replaceWith(stand);
-    }
+    stripRuntime(clone, out);
     parent.append(clone);
     return "<!doctype html>" + out.documentElement.outerHTML;
   }
@@ -206,6 +225,7 @@
       phase,
       tokens: readTokens(styleText),
       components,
+      pageHtml: bodyAt >= 0 ? pageDocument(doc, styleText) : "",
       behaviors: readBehaviors(scriptText + "\n" + styleText + "\n" + code.slice(bodyAt >= 0 ? bodyAt : code.length)),
       assets: readAssetIds(code),
     };
@@ -225,6 +245,9 @@
     let pending = null;
     let announced = "";
     let progress = null;
+    let thinkingText = "";
+    let thinkingTimer = null;
+    const page = { html: "", at: 0, follow: true };
     const tiles = new Map();
     const resizer = new ResizeObserver((entries) => {
       for (const entry of entries) {
@@ -259,7 +282,10 @@
       const now = node("p", "board-now");
       const live = node("p", "sr-only");
       live.setAttribute("aria-live", "polite");
-      head.append(overline, title, thesis, phases, now, live);
+      const ticker = node("pre", "board-ticker");
+      ticker.setAttribute("aria-hidden", "true");
+      ticker.hidden = true;
+      head.append(overline, title, thesis, phases, now, ticker, live);
 
       const identity = node("div", "board-identity");
       const palette = group("Palette", "board-palette");
@@ -268,6 +294,16 @@
       shape.hidden = true;
       identity.append(palette, type, shape);
 
+      const stage = node("div", "board-stage");
+      const thinking = group("Model reasoning", "board-thinking");
+      thinking.firstChild.append(node("span", "board-count", "the model's own notes, not verified"));
+      const thinkText = node("div", "board-think-text");
+      thinking.append(thinkText);
+      thinking.hidden = true;
+      const pageGroup = group("Page so far", "board-page");
+      const pageView = node("div", "board-page-view");
+      pageGroup.append(pageView);
+      pageGroup.hidden = true;
       const main = group("Components", "board-components");
       const count = node("span", "board-count");
       main.firstChild.append(count);
@@ -301,9 +337,13 @@
       }
       if (assets.children.length) mood.append(assets);
 
-      root.append(head, identity, main, behave, mood);
+      stage.append(thinking, pageGroup, main);
+      root.append(head, identity, stage, behave, mood);
       mount.append(root);
-      view = { root, phases, now, live, palette, type, shape, grid, empty, count, chips, behaveEmpty, assets };
+      view = { root, phases, now, ticker, live, palette, type, shape, grid, empty, count, chips, behaveEmpty, assets, thinking, thinkText, pageGroup, pageView };
+      page.html = "";
+      page.at = 0;
+      page.follow = true;
       drawPlanned();
       drawPhases("plan");
     }
@@ -345,7 +385,7 @@
       if (direction.type && direction.type.display) {
         const wrap = node("div", "board-specimens is-planned");
         wrap.append(
-          specimen("Display", direction.type.display, meta.title || direction.title || "Aa", true),
+          specimen("Display", direction.type.display, direction.title || meta.title || "Aa", true),
           specimen("Body", direction.type.body, direction.thesis || "The quick brown fox jumps over the lazy dog.", false),
         );
         view.type.append(wrap);
@@ -536,6 +576,77 @@
       drawComponents(lastResult.components);
       drawBehaviors(lastResult.behaviors, lastResult.assets);
       drawPhases(lastResult.phase);
+      drawPage(false);
+      drawTicker();
+      const compact = lastResult.phase !== "plan";
+      if (compact !== view.thinking.classList.contains("is-compact")) {
+        view.thinking.classList.toggle("is-compact", compact);
+        view.thinkText.scrollTop = view.thinkText.scrollHeight;
+      }
+    }
+
+    function writing() {
+      return mode === "live" && !["checking", "repairing", "saving", "failed"].includes(stage)
+        || stage === "repairing";
+    }
+
+    function drawTicker() {
+      const show = writing() && lastResult && lastResult.phase !== "plan";
+      view.ticker.hidden = !show;
+      if (!show) return;
+      const lines = latestCode.slice(-4000).split("\n").slice(-9);
+      view.ticker.textContent = lines.map((line) => line.length > 160 ? line.slice(0, 160) + "…" : line).join("\n");
+    }
+
+    function drawPage(force) {
+      const html = lastResult ? lastResult.pageHtml : "";
+      view.pageGroup.hidden = mode !== "live" || !html;
+      if (view.pageGroup.hidden || html === page.html) return;
+      const now = Date.now();
+      if (!force && page.html && now - page.at < PAGE_MS) return;
+      page.html = html;
+      page.at = now;
+      const vp = viewport();
+      const pageHeight = vp.key === "wide" ? 800 : 640;
+      const frame = node("iframe", "board-page-frame is-next");
+      frame.setAttribute("sandbox", "allow-same-origin");
+      frame.setAttribute("tabindex", "-1");
+      frame.title = "The page as written so far";
+      frame.style.width = vp.w + "px";
+      frame.style.height = pageHeight + "px";
+      view.pageView.style.aspectRatio = vp.w + " / " + pageHeight;
+      const scale = (view.pageView.clientWidth || 300) / vp.w;
+      frame.style.transform = "scale(" + scale + ")";
+      frame.addEventListener("load", () => {
+        try {
+          if (page.follow) frame.contentWindow.scrollTo(0, frame.contentDocument.documentElement.scrollHeight);
+        } catch {
+          // The page stays at its top when it cannot be scrolled.
+        }
+        for (const old of view.pageView.querySelectorAll(".board-page-frame:not(.is-next)")) old.remove();
+        frame.classList.remove("is-next");
+      });
+      frame.srcdoc = html;
+      view.pageView.append(frame);
+    }
+
+    function drawThinking() {
+      thinkingTimer = null;
+      if (!view || mode !== "live") return;
+      view.thinking.hidden = !thinkingText;
+      if (!thinkingText) return;
+      let tail = thinkingText.length > THINK_CHARS ? thinkingText.slice(-THINK_CHARS) : thinkingText;
+      if (tail.length < thinkingText.length) tail = "…" + tail.slice(tail.indexOf(" ") + 1);
+      const box = view.thinkText;
+      const pinned = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+      const parts = tail.split(/(#[0-9a-fA-F]{6}\b)/);
+      box.replaceChildren(...parts.map((part, index) => {
+        if (index % 2 === 0) return document.createTextNode(part);
+        const chip = node("span", "board-think-swatch", part);
+        chip.style.setProperty("--swatch", part);
+        return chip;
+      }));
+      if (pinned) box.scrollTop = box.scrollHeight;
     }
 
     function schedule() {
@@ -555,6 +666,9 @@
         lastResult = null;
         latestCode = "";
         announced = "";
+        thinkingText = "";
+        clearTimeout(thinkingTimer);
+        thinkingTimer = null;
         clearTimeout(pending);
         pending = null;
         build();
@@ -575,6 +689,10 @@
         stage = next;
         if (next === "repairing") seenRepair = true;
         drawPhases(lastResult ? lastResult.phase : "plan");
+        if (lastResult) {
+          drawPage(true);
+          drawTicker();
+        }
       },
       stop(outcome) {
         if (!view || mode !== "live") return;
@@ -595,6 +713,11 @@
         clearTimeout(pending);
         build();
         render();
+      },
+      updateThinking(text) {
+        if (!view || mode !== "live" || text === thinkingText) return;
+        thinkingText = text;
+        if (!thinkingTimer) thinkingTimer = setTimeout(drawThinking, THINK_MS);
       },
       setProgress(next) {
         progress = next || null;

@@ -263,7 +263,8 @@ async def _post_stream(config: ProviderSettings, headers: dict, payload: dict, o
                         pieces.append(piece)
                         on_delta(piece)
                     elif delta.get("reasoning_content") or delta.get("reasoning"):
-                        on_delta("", reasoning=True)
+                        thought = delta.get("reasoning_content") or delta.get("reasoning")
+                        on_delta(thought if isinstance(thought, str) else "", reasoning=True)
                     if choices[0].get("finish_reason"):
                         finish_reason = choices[0]["finish_reason"]
     except httpx.TimeoutException as exc:

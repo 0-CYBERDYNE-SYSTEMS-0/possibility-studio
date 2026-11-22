@@ -4,6 +4,7 @@ import json
 import time
 
 _runs: dict[str, dict] = {}
+MAX_THINKING = 400_000
 
 _ESCAPES = {'"': '"', "\\": "\\", "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
 
@@ -21,6 +22,7 @@ def start(operation_id: str, phase: str, max_tokens: int) -> None:
         "chunks": 0,
         "reasoning": 0,
         "text": "",
+        "thinking": "",
     }
 
 
@@ -33,6 +35,8 @@ def recorder(operation_id: str):
         run["last"] = now
         if reasoning:
             run["reasoning"] += 1
+            if text and len(run["thinking"]) < MAX_THINKING:
+                run["thinking"] += text
             return
         if run["first"] is None:
             run["first"] = now
@@ -167,6 +171,16 @@ def cards(operation_id: str) -> dict:
         elif char == "]" and depth == 0:
             break
     return {"active": True, "cards": found}
+
+
+def thinking(operation_id: str, serial: int, offset: int) -> dict:
+    run = _runs.get(operation_id)
+    if not run:
+        return {"active": False, "serial": 0, "length": 0, "offset": 0, "text": ""}
+    text = run["thinking"]
+    if run["serial"] != serial or offset > len(text):
+        offset = 0
+    return {"active": True, "serial": run["serial"], "length": len(text), "offset": offset, "text": text[offset:]}
 
 
 def draft(operation_id: str, serial: int, offset: int) -> dict:

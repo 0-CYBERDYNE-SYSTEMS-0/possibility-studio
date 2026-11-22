@@ -1948,6 +1948,10 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
     async def get_operation_draft(operation_id: str, serial: int = 0, offset: int = Query(0, ge=0)):
         return JSONResponse(live.draft(operation_id, serial, offset), headers={"Cache-Control": "no-store"})
 
+    @app.get("/api/operations/{operation_id}/thinking")
+    async def get_operation_thinking(operation_id: str, serial: int = 0, offset: int = Query(0, ge=0)):
+        return JSONResponse(live.thinking(operation_id, serial, offset), headers={"Cache-Control": "no-store"})
+
     @app.get("/api/operations/{operation_id}/cards")
     async def get_operation_cards(operation_id: str):
         found = live.cards(operation_id)
