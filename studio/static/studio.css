@@ -759,3 +759,8 @@ body[data-view="shape"] .board-panel:not([hidden]) { flex: 1; min-height: 0; ove
 .skill-files { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 12px; padding: 0; list-style: none; }
 .skill-files li { padding: 3px 8px; border: 1px solid var(--line); background: var(--paper-bright); font: 10px ui-monospace, Menlo, monospace; color: var(--ink-soft); }
 .skill-md { width: 100%; min-height: 340px; padding: 10px; border: 1px solid var(--line); background: var(--code-bg); color: #e7e3d8; font: 11px/1.5 ui-monospace, Menlo, monospace; resize: vertical; }
+.refine-eye { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; margin: 8px 0 0; color: var(--ink-soft); font-size: 11px; cursor: pointer; }
+.refine-eye input { margin: 0; accent-color: var(--orange); }
+.refine-eye span { font-weight: 700; }
+.refine-eye small { color: var(--text-2); font: 11px/1.4 var(--serif); }
+.refine-eye:has(input:disabled) { cursor: default; opacity: .7; }

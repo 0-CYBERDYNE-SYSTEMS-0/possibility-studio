@@ -164,6 +164,67 @@ async def _shoot(async_playwright, source: str) -> bytes:
                 pass
 
 
+async def capture_views(source: str, targets: list[dict]) -> tuple[list[dict], str | None]:
+    try:
+        from playwright.async_api import async_playwright
+    except ImportError:
+        return [], "Playwright is not installed."
+    try:
+        return await asyncio.wait_for(_capture(async_playwright, source, targets), timeout=30), None
+    except Exception as exc:
+        return [], "Screenshot unavailable: " + str(exc)[:250]
+
+
+async def _capture(async_playwright, source: str, targets: list[dict]) -> list[dict]:
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch(headless=True)
+        try:
+            context = await browser.new_context(viewport={"width": 1280, "height": 800})
+            async def block_network(route):
+                await route.abort()
+            await context.route("**/*", block_network)
+            page = await context.new_page()
+            await page.set_content(source, wait_until="load", timeout=8000)
+            await page.wait_for_timeout(1200)
+            views = [{
+                "label": "Current version at 1280x800",
+                "media_type": "image/jpeg",
+                "bytes": await page.screenshot(type="jpeg", quality=72),
+            }]
+            for target in targets[:3]:
+                try:
+                    element = page.locator(target["path"]).first
+                    if not await element.is_visible():
+                        continue
+                    box = await element.bounding_box()
+                    scroll_y = await page.evaluate("window.scrollY")
+                    options: dict[str, Any] = {"type": "jpeg", "quality": 80}
+                    if box and (box["width"] > 1280 or box["height"] > 800):
+                        options["full_page"] = True
+                        options["clip"] = {
+                            "x": max(box["x"], 0),
+                            "y": max(box["y"] + scroll_y, 0),
+                            "width": min(box["width"], 1280),
+                            "height": min(box["height"], 800),
+                        }
+                        data = await page.screenshot(**options)
+                    else:
+                        data = await element.screenshot(**options)
+                except Exception:
+                    continue
+                views.append({
+                    "label": "Close-up of the picked part: " + (target.get("name") or target.get("tag") or "element"),
+                    "media_type": "image/jpeg",
+                    "bytes": data,
+                })
+            return views
+        finally:
+            try:
+                await asyncio.wait_for(browser.close(), timeout=3)
+            except Exception:
+                pass
+
+
 def _instrument_webgl(source: str) -> str:
     script = """<script>(() => {
       const original = HTMLCanvasElement.prototype.getContext;

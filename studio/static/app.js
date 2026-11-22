@@ -967,6 +967,7 @@
       ? ""
       : "A reference is attached. Turn on the explicit image-input setting if you want to send it to the configured model.";
     modeBadge();
+    syncRefineEye();
     drawDirections();
     drawHistory();
   }
@@ -1546,7 +1547,7 @@
       + hashText(instruction + targets.map((item) => item.path).join("|"));
     const result = await startRequest({
       path: "/api/revisions/" + encodeURIComponent(state.activeRevisionId) + "/refine",
-      body: { instruction, targets },
+      body: { instruction, targets, screenshot: $("#refine-screenshot").checked && !$("#refine-screenshot").disabled },
       slot,
       kind: "refine",
     });
@@ -1832,6 +1833,16 @@
   }
 
   const ZOOM_STEPS = [0.25, 0.33, 0.5, 0.67, 0.75, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2];
+
+  function syncRefineEye() {
+    const box = $("#refine-screenshot");
+    const vision = Boolean(state.settings.vision_supported);
+    box.disabled = !vision;
+    box.checked = vision && localStorage.getItem("studio-refine-screenshot") !== "off";
+    $("#refine-eye-note").textContent = vision
+      ? "A screenshot of the current version, plus close-ups of parts you picked, goes with the edit."
+      : "Turn on image input in Provider settings to send screenshots.";
+  }
 
   function setupZoom() {
     let index = ZOOM_STEPS.indexOf(Number(localStorage.getItem("studio-preview-zoom")));
@@ -2123,6 +2134,9 @@
     setupFields();
     setupInspector();
     setupZoom();
+    $("#refine-screenshot").addEventListener("change", () => {
+      localStorage.setItem("studio-refine-screenshot", $("#refine-screenshot").checked ? "on" : "off");
+    });
     setupSkillExport();
     setupProjectExport();
     setupBuildView();

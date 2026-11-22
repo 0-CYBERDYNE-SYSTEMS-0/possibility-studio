@@ -31,7 +31,7 @@ from .assets import (
     render_assets,
     validate_asset,
 )
-from .checks import browser_check, screenshot_page
+from .checks import browser_check, capture_views, screenshot_page
 from .provider import (
     PROVIDER_PRESETS,
     ProviderError,
@@ -179,6 +179,7 @@ class RefinementTarget(BaseModel):
 class RefinementInput(BaseModel):
     instruction: str = Field(min_length=1, max_length=MAX_INSTRUCTION_LENGTH)
     targets: list[RefinementTarget] = Field(default_factory=list, max_length=5)
+    screenshot: bool = True
 
 
 class SkillInput(BaseModel):
@@ -474,6 +475,11 @@ async def _run_operation(app: FastAPI, operation_id: str) -> None:
                     _alternative_direction(root, parent["alternative_id"])
                 )
                 instruction = request_data["instruction"]
+                targets = request_data.get("targets") or []
+                view_images: list[dict] | None = None
+                view_error: str | None = None
+                if request_data.get("screenshot", True) and config.vision_supported:
+                    view_images, view_error = await capture_views(_export_document(root, parent), targets)
                 outcome, model_name = await _generate_artifact(
                     root,
                     config,
@@ -481,8 +487,10 @@ async def _run_operation(app: FastAPI, operation_id: str) -> None:
                     alternative,
                     instruction,
                     mode="refine",
-                    targets=request_data.get("targets") or [],
+                    targets=targets,
                     parent_html=parent["source_html"],
+                    view_images=view_images,
+                    view_error=view_error,
                     assets=request_data.get("_assets") or asset_snapshot(root, project_id),
                     operation_id=operation_id,
                 )
@@ -660,7 +668,7 @@ async def _generate_suggestions(root: Path, config, revision: dict) -> list[dict
     response = await chat_completion(
         config,
         [{"role": "system", "content": prompt}, {"role": "user", "content": user_text}],
-        max_tokens=4000,
+        max_tokens=min(config.code_max_tokens, 16000),
         json_schema=SUGGESTIONS_FORMAT,
     )
     raw = response["content"]
@@ -811,14 +819,14 @@ async def _generate_directions(root: Path, config, request_data: dict, operation
         "For every behavior assumption, explicitly say it is inferred and editable. "
         "If no behavior assumption applies, say so."
     )
-    live.start(operation_id, "generating", 2400)
+    live.start(operation_id, "generating", min(config.code_max_tokens, 32000))
     response = await chat_completion(
         config,
         [
             {"role": "system", "content": prompt},
             {"role": "user", "content": user_content},
         ],
-        max_tokens=2400,
+        max_tokens=min(config.code_max_tokens, 32000),
         json_schema=DIRECTIONS_FORMAT,
         on_delta=live.recorder(operation_id),
     )
@@ -1049,6 +1057,8 @@ async def _generate_artifact(
     targets: list[dict[str, str]] | None = None,
     parent_html: str | None = None,
     assets: list[dict[str, Any]] | None = None,
+    view_images: list[dict] | None = None,
+    view_error: str | None = None,
     operation_id: str,
 ) -> tuple[dict[str, Any], str]:
     assets = assets or []
@@ -1096,7 +1106,8 @@ async def _generate_artifact(
     )
     if reference and config.vision_supported:
         request_text += (
-            "A reference image is attached. Follow its visual language according to the stated intent. "
+            ("The first attached image is the reference image. " if mode == "refine" and view_images else "")
+            + "A reference image is attached. Follow its visual language according to the stated intent. "
             "Behavior inferred from the image must be treated as an editable interpretation.\n"
         )
     elif reference:
@@ -1122,6 +1133,13 @@ async def _generate_artifact(
                 )
                 + "\n"
             )
+    if mode == "refine" and view_images:
+        request_text += (
+            "Screenshots of the current version are attached. Use them to see what the user sees; "
+            "the source below is the truth for structure.\n"
+        )
+    elif mode == "refine" and view_error:
+        request_text += "A screenshot of the current version could not be taken: " + view_error + ".\n"
     messages = [{"role": "system", "content": preamble}]
     user_content: Any = request_text
     if reference and config.vision_supported:
@@ -1135,6 +1153,18 @@ async def _generate_artifact(
                 },
             },
         ]
+    if mode == "refine" and view_images:
+        if not isinstance(user_content, list):
+            user_content = [{"type": "text", "text": request_text}]
+        for image in view_images[:4]:
+            user_content.append({"type": "text", "text": image["label"] + ":"})
+            user_content.append({
+                "type": "image_url",
+                "image_url": {
+                    "url": "data:" + image["media_type"] + ";base64,"
+                    + base64.b64encode(image["bytes"]).decode("ascii")
+                },
+            })
     if mode == "refine" and parent_html:
         if len(parent_html.encode("utf-8")) > 350_000:
             raise ValueError("This saved prototype is too large to send for refinement.")
@@ -2104,6 +2134,7 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
             "instruction": instruction,
             "targets": [item.model_dump() for item in body.targets],
             "_reference": _reference_snapshot(revision),
+            "screenshot": body.screenshot,
             "_assets": asset_snapshot(root, revision["project_id"]),
         }
         fingerprint = _fingerprint(revision["project_id"], "refine", request_data)

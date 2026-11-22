@@ -63,6 +63,9 @@ def client(tmp_path: Path, monkeypatch):
             "repair_attempted": False,
         }
     monkeypatch.setattr(app_module, "browser_check", offline_browser_check)
+    async def offline_capture_views(source, targets):
+        return [], "Playwright is skipped by the offline unit-test fixture"
+    monkeypatch.setattr(app_module, "capture_views", offline_capture_views)
     with TestClient(application, base_url=ORIGIN) as test_client:
         yield test_client
 
@@ -255,7 +258,7 @@ def test_sample_workflow_refines_immutably_and_reopens_without_generation(client
     assert directions["status"] == "succeeded"
     assert len(directions["result"]["directions"]) == 3
     assert "inferred" in directions["result"]["directions"][0]["behavior_assumption"]
-    assert calls[0]["max_tokens"] == 2400
+    assert calls[0]["max_tokens"] == min(12000, 32000)
     vision_content = calls[0]["messages"][1]["content"]
     assert isinstance(vision_content, list)
     assert any(
@@ -918,7 +921,12 @@ def test_one_evidence_driven_repair_uses_configured_token_bound(client, monkeypa
     ).json()
     operation = wait_for_operation(client, selection["operation_id"])
     assert operation["status"] == "succeeded", operation.get("error")
-    assert sum(call["max_tokens"] == 8400 for call in calls) == 2
+    artifact_calls = [
+        call for call in calls
+        if "exactly three materially different" not in call["messages"][0]["content"]
+        and "creative director" not in call["messages"][0]["content"]
+    ]
+    assert [call["max_tokens"] for call in artifact_calls] == [8400, 8400]
     revision = client.get(f"/api/revisions/{operation['result']['revision_id']}").json()
     assert revision["checks"]["repair_attempted"] is True
     assert revision["source_html"].find("Repaired") >= 0
@@ -1153,6 +1161,78 @@ def test_refine_sends_picked_parts_to_the_model_and_limits_them(client, monkeypa
     )
     assert wait_for_operation(client, without.json()["operation_id"])["status"] == "succeeded"
     assert "picked these parts" not in calls[-1]["messages"][1]["content"]
+
+
+def refine_with_views(client, monkeypatch, key, views, *, vision=True, **body):
+    calls = install_provider_mock(monkeypatch)
+    configure_provider(client, vision=vision)
+    revision_id = build_revision(client, key)
+    seen = []
+    async def fake_capture(source, targets):
+        seen.append(targets)
+        return views
+    monkeypatch.setattr(app_module, "capture_views", fake_capture)
+    response = client.post(
+        f"/api/revisions/{revision_id}/refine",
+        headers=same_origin(**{"Idempotency-Key": key + "-refine"}),
+        json={"instruction": "Make this softer.", **body},
+    )
+    assert wait_for_operation(client, response.json()["operation_id"])["status"] == "succeeded"
+    return calls[-1]["messages"][1]["content"], seen
+
+
+def test_refine_sends_current_screen_images(client, monkeypatch):
+    views = ([
+        {"label": "Current version at 1280x800", "media_type": "image/jpeg", "bytes": b"view"},
+        {"label": "Close-up of the picked part: note-card", "media_type": "image/jpeg", "bytes": b"part"},
+    ], None)
+    content, seen = refine_with_views(client, monkeypatch, "shots", views)
+    assert len(seen) == 1
+    assert isinstance(content, list)
+    urls = [part["image_url"]["url"] for part in content if part["type"] == "image_url"]
+    assert urls == [
+        "data:image/jpeg;base64," + base64.b64encode(b"view").decode("ascii"),
+        "data:image/jpeg;base64," + base64.b64encode(b"part").decode("ascii"),
+    ]
+    texts = [part["text"] for part in content if part["type"] == "text"]
+    assert "Current version at 1280x800:" in texts
+    assert "Close-up of the picked part: note-card:" in texts
+    assert "Screenshots of the current version are attached." in texts[0]
+
+
+def test_refine_without_screenshot_sends_no_screen_images(client, monkeypatch):
+    views = ([{"label": "Current version at 1280x800", "media_type": "image/jpeg", "bytes": b"view"}], None)
+    content, seen = refine_with_views(client, monkeypatch, "noshot", views, screenshot=False)
+    assert seen == []
+    assert isinstance(content, str)
+    assert "Screenshots of the current version" not in content
+
+
+def test_refine_with_vision_off_skips_capture(client, monkeypatch):
+    content, seen = refine_with_views(client, monkeypatch, "novision", ([], None), vision=False)
+    assert seen == []
+    assert isinstance(content, str)
+
+
+def test_refine_continues_when_capture_fails(client, monkeypatch):
+    content, seen = refine_with_views(client, monkeypatch, "capfail", ([], "Screenshot unavailable: boom"))
+    assert len(seen) == 1
+    assert isinstance(content, str)
+    assert "A screenshot of the current version could not be taken: Screenshot unavailable: boom." in content
+
+
+def test_suggestions_use_bounded_output_cap(client, monkeypatch):
+    caps = []
+    delegate = install_provider_mock(monkeypatch)
+    original = app_module.chat_completion
+    async def spy(config, messages, *, max_tokens, **kwargs):
+        if "creative director" in messages[0]["content"]:
+            caps.append(max_tokens)
+        return await original(config, messages, max_tokens=max_tokens, **kwargs)
+    monkeypatch.setattr(app_module, "chat_completion", spy)
+    configure_provider(client, code_max_tokens=50000)
+    wait_for_suggestions(client, build_revision(client, "cap"))
+    assert caps == [16000]
 
 
 def wait_for_suggestions(client, revision_id: str) -> dict:
