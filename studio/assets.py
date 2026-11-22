@@ -130,7 +130,7 @@ def render_assets(
     assets: list[dict[str, Any]],
     *,
     vendor_path: Path,
-    needs_asset: bool = False,
+    needs_asset: bool | str = False,
 ) -> str:
     by_id = {item["id"]: item for item in assets}
     raw_references = re.findall(r"studio-asset:([^\s\"'<>),;]+)", source_html, re.IGNORECASE)
@@ -196,7 +196,7 @@ def render_assets(
     else:
         rendered = rendered_with_head
     if needs_asset:
-        message = html.escape("This request needs a compatible video asset before it can play.")
+        message = html.escape(needs_asset if isinstance(needs_asset, str) else "This request needs a compatible video asset before it can play.")
         notice = (
             '<aside role="status" style="margin:1rem;padding:1rem;border:1px solid #a65;'
             'background:#fff4dd;color:#342719">' + message + "</aside>"

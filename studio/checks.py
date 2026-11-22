@@ -1,8 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
 import re
+import struct
+import zlib
 from typing import Any
+
+BLANK_SHARE = 0.02
+PIXEL_DELTA = 24
+FALLBACK_PATTERN = r"(could not start|failed to load|not supported|unavailable|fallback|flat preview|something went wrong|error loading)"
 
 
 async def browser_check(source: str) -> dict[str, Any]:
@@ -22,13 +30,16 @@ async def browser_check(source: str) -> dict[str, Any]:
 
     errors: list[str] = []
     try:
-        observations = await asyncio.wait_for(_check_in_chromium(async_playwright, source, errors), timeout=20)
+        observations = await asyncio.wait_for(_check_in_chromium(async_playwright, source, errors), timeout=60)
         unique_errors = list(dict.fromkeys(errors))[:20]
         result.update(observations)
         result["errors"] = unique_errors
-        has_overflow = any(item["horizontal_overflow"] for item in observations.values())
-        result["status"] = "failed" if unique_errors or has_overflow else "passed"
-        for name, item in observations.items():
+        views = {name: item for name, item in observations.items() if name in ("desktop", "narrow")}
+        has_overflow = any(item["horizontal_overflow"] for item in views.values())
+        visual_errors = _visual_errors(observations)
+        result["status"] = "failed" if unique_errors or has_overflow or visual_errors else "passed"
+        result["errors"].extend(visual_errors)
+        for name, item in views.items():
             if item["horizontal_overflow"]:
                 result["errors"].append(
                     _format_overflow_error(
@@ -124,6 +135,9 @@ async def _check_in_chromium(async_playwright, source: str, errors: list[str]) -
                       };
                     }"""
                 )
+                observations[name]["visual"] = await _visual_pass(page)
+                if name == "desktop":
+                    observations["interaction"] = await _interaction_pass(page, errors)
                 await page.close()
             await context.close()
             return observations
@@ -132,6 +146,253 @@ async def _check_in_chromium(async_playwright, source: str, errors: list[str]) -
                 await asyncio.wait_for(browser.close(), timeout=3)
             except Exception:
                 pass
+
+
+VISUAL_JS = """(fallbackPattern) => {
+  const visible = element => {
+    const rect = element.getBoundingClientRect();
+    const style = getComputedStyle(element);
+    return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none' && Number(style.opacity) > 0;
+  };
+  const ownText = element => [...element.childNodes].filter(node => node.nodeType === 3).map(node => node.textContent).join(' ').replace(/\\s+/g, ' ').trim();
+  const selectorOf = element => element.tagName.toLowerCase() + (element.id ? '#' + element.id : '') + [...element.classList].slice(0, 3).map(name => '.' + name).join('');
+  const parse = value => {
+    const match = value.match(/rgba?\\(([^)]+)\\)/);
+    if (!match) return null;
+    const parts = match[1].split(/[ ,\\/]+/).filter(Boolean).map(Number);
+    return [parts[0], parts[1], parts[2], parts.length > 3 ? parts[3] : 1];
+  };
+  const canvases = [...document.querySelectorAll('canvas')].map((element, index) => ({element, index})).filter(item => visible(item.element)).slice(0, 4).map(item => ({index: item.index, width: Math.round(item.element.getBoundingClientRect().width), height: Math.round(item.element.getBoundingClientRect().height)}));
+  const fallback = new RegExp(fallbackPattern, 'i');
+  const fallbackText = [];
+  const clipped = [];
+  const contrast = [];
+  for (const element of document.body.querySelectorAll('*')) {
+    if (['SCRIPT', 'STYLE', 'NOSCRIPT'].includes(element.tagName)) continue;
+    const text = ownText(element);
+    if (!text || !visible(element)) continue;
+    const style = getComputedStyle(element);
+    if (fallbackText.length < 3 && fallback.test(text)) fallbackText.push(text.slice(0, 120));
+    const hidden = ['hidden', 'clip'].includes(style.overflowX) || ['hidden', 'clip'].includes(style.overflowY);
+    if (clipped.length < 5 && hidden && style.textOverflow !== 'ellipsis' && (element.scrollWidth > element.clientWidth + 2 || element.scrollHeight > element.clientHeight + 2)) {
+      clipped.push({selector: selectorOf(element).slice(0, 140), text: text.slice(0, 80)});
+    }
+    if (contrast.length < 300 && parseFloat(style.fontSize) >= 10) {
+      let background = null;
+      let skip = false;
+      for (let node = element; node; node = node.parentElement) {
+        const nodeStyle = getComputedStyle(node);
+        if (nodeStyle.backgroundImage !== 'none') { skip = true; break; }
+        const color = parse(nodeStyle.backgroundColor);
+        if (color && color[3] > 0) { background = color; break; }
+      }
+      const foreground = parse(style.color);
+      if (!skip && foreground) contrast.push({selector: selectorOf(element).slice(0, 140), text: text.slice(0, 80), foreground, background: background || [255, 255, 255, 1]});
+    }
+  }
+  return {canvases, fallbackText, clipped, contrast};
+}"""
+
+INTERACTION_JS = "button => !button.disabled && button.type !== 'submit' && (button.innerText || '').trim().length > 0 && button.getBoundingClientRect().width > 0 && getComputedStyle(button).visibility !== 'hidden'"
+
+
+def decode_png(data: bytes) -> tuple[int, int, int, list[bytearray]]:
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError("not a PNG")
+    position, header, compressed = 8, None, []
+    while position < len(data):
+        length, kind = struct.unpack(">I4s", data[position:position + 8])
+        body = data[position + 8:position + 8 + length]
+        position += 12 + length
+        if kind == b"IHDR":
+            header = struct.unpack(">IIBBBBB", body)
+        elif kind == b"IDAT":
+            compressed.append(body)
+        elif kind == b"IEND":
+            break
+    if header is None:
+        raise ValueError("missing header")
+    width, height, depth, color, _, _, interlace = header
+    if depth != 8 or color not in (2, 6) or interlace != 0:
+        raise ValueError("unsupported PNG format")
+    channels = 3 if color == 2 else 4
+    stride = width * channels
+    raw = zlib.decompress(b"".join(compressed))
+    if len(raw) != height * (stride + 1):
+        raise ValueError("bad PNG data")
+    rows: list[bytearray] = []
+    previous = bytearray(stride)
+    for y in range(height):
+        start = y * (stride + 1)
+        kind = raw[start]
+        row = bytearray(raw[start + 1:start + 1 + stride])
+        if kind == 1:
+            for i in range(channels, stride):
+                row[i] = (row[i] + row[i - channels]) & 255
+        elif kind == 2:
+            for i in range(stride):
+                row[i] = (row[i] + previous[i]) & 255
+        elif kind == 3:
+            for i in range(stride):
+                left = row[i - channels] if i >= channels else 0
+                row[i] = (row[i] + ((left + previous[i]) >> 1)) & 255
+        elif kind == 4:
+            for i in range(stride):
+                a = row[i - channels] if i >= channels else 0
+                b = previous[i]
+                c = previous[i - channels] if i >= channels else 0
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                predictor = a if pa <= pb and pa <= pc else b if pb <= pc else c
+                row[i] = (row[i] + predictor) & 255
+        elif kind != 0:
+            raise ValueError("bad PNG filter")
+        rows.append(row)
+        previous = row
+    return width, height, channels, rows
+
+
+def changed_share(data: bytes) -> float:
+    width, height, channels, rows = decode_png(data)
+    corner = rows[0][:3]
+    cache: dict[bytes, int] = {}
+    changed = 0
+    for row in rows:
+        key = bytes(row)
+        if key not in cache:
+            cache[key] = sum(
+                1
+                for i in range(0, width * channels, channels)
+                if abs(row[i] - corner[0]) > PIXEL_DELTA
+                or abs(row[i + 1] - corner[1]) > PIXEL_DELTA
+                or abs(row[i + 2] - corner[2]) > PIXEL_DELTA
+            )
+        changed += cache[key]
+    return changed / (width * height)
+
+
+def contrast_ratio(foreground: list[float], background: list[float]) -> float:
+    def luminance(color: list[float]) -> float:
+        channels = []
+        for value in color[:3]:
+            value = value / 255
+            channels.append(value / 12.92 if value <= 0.03928 else ((value + 0.055) / 1.055) ** 2.4)
+        return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2]
+
+    alpha = foreground[3] if len(foreground) > 3 else 1
+    blended = [foreground[i] * alpha + background[i] * (1 - alpha) for i in range(3)]
+    lighter, darker = sorted((luminance(blended), luminance(background)), reverse=True)
+    return (lighter + 0.05) / (darker + 0.05)
+
+
+CHANGED_SHARE_JS = """async (encoded) => {
+  const bytes = Uint8Array.from(atob(encoded), (char) => char.charCodeAt(0));
+  const bitmap = await createImageBitmap(new Blob([bytes], { type: "image/png" }));
+  const width = Math.max(1, Math.min(256, bitmap.width));
+  const height = Math.max(1, Math.round(bitmap.height * width / bitmap.width));
+  const canvas = new OffscreenCanvas(width, height);
+  const context = canvas.getContext("2d");
+  context.imageSmoothingEnabled = false;
+  context.drawImage(bitmap, 0, 0, width, height);
+  const pixels = context.getImageData(0, 0, width, height).data;
+  const [red, green, blue] = [pixels[0], pixels[1], pixels[2]];
+  let changed = 0;
+  for (let index = 0; index < pixels.length; index += 4) {
+    if (Math.abs(pixels[index] - red) > 24 || Math.abs(pixels[index + 1] - green) > 24
+        || Math.abs(pixels[index + 2] - blue) > 24) changed += 1;
+  }
+  return changed / (width * height);
+}"""
+
+
+async def _visual_pass(page) -> dict[str, Any]:
+    found = await page.evaluate(VISUAL_JS, FALLBACK_PATTERN)
+    canvases = []
+    viewport = page.viewport_size or {"width": 1280, "height": 800}
+    for item in found["canvases"]:
+        try:
+            canvas = page.locator("canvas").nth(item["index"])
+            await canvas.evaluate("element => element.scrollIntoView({block: 'center'})")
+            box = await canvas.bounding_box()
+            if not box:
+                continue
+            left, top = max(0.0, box["x"]), max(0.0, box["y"])
+            right = min(float(viewport["width"]), box["x"] + box["width"])
+            bottom = min(float(viewport["height"]), box["y"] + box["height"])
+            if right - left < 2 or bottom - top < 2:
+                continue
+            # Clip the page instead of shooting the element, which waits for animation to stop.
+            data = await page.screenshot(
+                type="png", clip={"x": left, "y": top, "width": right - left, "height": bottom - top}
+            )
+            try:
+                share = float(await page.evaluate(CHANGED_SHARE_JS, base64.b64encode(data).decode("ascii")))
+            except Exception:
+                share = changed_share(data)
+        except Exception:
+            continue
+        canvases.append({**item, "changed_share": round(share, 4)})
+    await page.evaluate("() => window.scrollTo(0, 0)")
+    low_contrast = []
+    for item in found["contrast"]:
+        ratio = contrast_ratio(item["foreground"], item["background"])
+        if ratio < 3.0 and len(low_contrast) < 5:
+            low_contrast.append({"selector": item["selector"], "text": item["text"], "ratio": round(ratio, 2)})
+    return {
+        "canvases": canvases,
+        "blank_canvases": sum(1 for item in canvases if item["changed_share"] < BLANK_SHARE),
+        "fallback_text": found["fallbackText"],
+        "clipped_text": found["clipped"],
+        "low_contrast": low_contrast,
+    }
+
+
+async def _interaction_pass(page, errors: list[str]) -> dict[str, Any]:
+    clicked: list[str] = []
+    changed: list[bool] = []
+    click_errors: list[str] = []
+    try:
+        handles = await page.query_selector_all("button")
+        buttons = []
+        for handle in handles:
+            if len(buttons) >= 4:
+                break
+            if await handle.evaluate(INTERACTION_JS):
+                buttons.append(handle)
+        before = hashlib.sha256(await page.screenshot(type="jpeg", quality=40)).hexdigest() if buttons else ""
+        for handle in buttons:
+            label = " ".join((await handle.inner_text()).split())[:60]
+            seen = len(errors)
+            try:
+                # Click through script so a canvas layered over the button cannot block it.
+                await handle.evaluate("element => element.click()")
+            except Exception:
+                continue
+            await page.wait_for_timeout(500)
+            after = hashlib.sha256(await page.screenshot(type="jpeg", quality=40)).hexdigest()
+            clicked.append(label)
+            changed.append(before != after)
+            before = after
+            click_errors.extend(f'Clicking "{label}" threw: {message}'[:300] for message in errors[seen:])
+    except Exception:
+        pass
+    return {"clicked": clicked, "changed": changed, "errors": click_errors}
+
+
+def _visual_errors(observations: dict[str, Any]) -> list[str]:
+    lines = []
+    for name in ("desktop", "narrow"):
+        visual = (observations.get(name) or {}).get("visual") or {}
+        for item in visual.get("canvases", []):
+            if item["changed_share"] < BLANK_SHARE:
+                lines.append(
+                    f"Canvas {item['index'] + 1} at {name} is blank: "
+                    f"{item['changed_share'] * 100:.1f}% of its pixels differ from the background."
+                )
+        for text in visual.get("fallback_text", []):
+            lines.append(f'The page shows fallback text at {name}: "{text}"')
+    lines.extend((observations.get("interaction") or {}).get("errors", []))
+    return lines
 
 
 async def screenshot_page(source: str) -> tuple[bytes | None, str | None]:

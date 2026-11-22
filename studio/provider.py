@@ -91,6 +91,9 @@ class ProviderSettings:
     reasoning_effort: str = ""
     auto_repair: bool = True
     request_timeout: int = 180
+    review_model: str = ""
+    review_enabled: bool = True
+    auto_improve: bool = False
 
     @property
     def ready(self) -> bool:
@@ -166,9 +169,21 @@ def settings(root) -> ProviderSettings:
         url = ""
     if len(model) > 200:
         model = ""
+    review_model = stored.get("review_model", os.environ.get("STUDIO_REVIEW_MODEL", "")).strip()
+    if len(review_model) > 200:
+        review_model = ""
+    stored_review = stored.get("review_enabled")
+    env_review = _env_optional_bool("STUDIO_REVIEW_ENABLED")
+    review_enabled = (
+        stored_review == "true"
+        if stored_review is not None
+        else True if env_review is None else env_review
+    )
+    stored_improve = stored.get("auto_improve")
+    auto_improve = stored_improve == "true" if stored_improve is not None else _env_bool("STUDIO_AUTO_IMPROVE")
     return ProviderSettings(
         url, model, key, vision_enabled, code_max_tokens, reasoning_effort, auto_repair,
-        request_timeout,
+        request_timeout, review_model, review_enabled, auto_improve,
     )
 
 

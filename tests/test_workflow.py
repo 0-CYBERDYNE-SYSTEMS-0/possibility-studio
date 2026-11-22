@@ -187,7 +187,7 @@ def install_provider_mock(monkeypatch, *, fail: str | None = None):
 
     async def fake_chat(config, messages, *, max_tokens, **_):
         system = messages[0]["content"]
-        if "creative director" in system:
+        if "creative director" in system and "exactly three materially different" not in system:
             suggestions = [
                 {"kind": "refine", "title": "Sharpen the note", "change": "Make the note card easier to read."},
                 {"kind": "expand", "title": "Add a second note", "change": "Add a second saved note below the first."},
@@ -255,7 +255,7 @@ def test_sample_workflow_refines_immutably_and_reopens_without_generation(client
     ).json()
     assert duplicate["operation_id"] == first["operation_id"]
     directions = wait_for_operation(client, first["operation_id"])
-    assert directions["status"] == "succeeded"
+    assert directions["status"] == "succeeded", directions["error"]
     assert len(directions["result"]["directions"]) == 3
     assert "inferred" in directions["result"]["directions"][0]["behavior_assumption"]
     assert calls[0]["max_tokens"] == min(12000, 32000)
@@ -829,7 +829,7 @@ def test_missing_video_asset_is_reported_and_visible_without_a_fake_video(client
     assert any(item["status"] == "needs_asset" for item in revision["requirements"])
     assert "<video" not in revision["source_html"]
     preview = client.get(f"/api/revisions/{revision_id}/preview")
-    assert "needs a compatible video asset" in preview.text
+    assert "Upload an MP4 or WebM asset to provide real video playback." in preview.text
     assert "<video" not in preview.text
 
 
@@ -1226,7 +1226,7 @@ def test_suggestions_use_bounded_output_cap(client, monkeypatch):
     delegate = install_provider_mock(monkeypatch)
     original = app_module.chat_completion
     async def spy(config, messages, *, max_tokens, **kwargs):
-        if "creative director" in messages[0]["content"]:
+        if "creative director" in messages[0]["content"] and "exactly three materially different" not in messages[0]["content"]:
             caps.append(max_tokens)
         return await original(config, messages, max_tokens=max_tokens, **kwargs)
     monkeypatch.setattr(app_module, "chat_completion", spy)

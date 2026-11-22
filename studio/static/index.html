@@ -56,6 +56,7 @@
                 <span id="initial-assets-name">＋ Files</span>
                 <input id="initial-assets" type="file" accept=".png,.jpg,.jpeg,.webp,.mp4,.webm,.glb,image/png,image/jpeg,image/webp,video/mp4,video/webm,model/gltf-binary" multiple>
               </label>
+              <button class="chip-upload enhance-trigger" type="button" id="enhance-brief">✦ Enhance</button>
               <button class="button-primary" type="submit"><span>Generate three directions</span><b aria-hidden="true">↗</b></button>
             </div>
             <details class="more-options">
@@ -162,6 +163,7 @@
             <span class="canvas-dot" aria-hidden="true">·</span>
             <span id="revision-model"></span>
             <span class="canvas-spacer"></span>
+            <button type="button" class="review-chip" id="review-chip" hidden></button>
             <span class="canvas-status"><i></i> Saved version</span>
           </div>
           <div class="preview-shell" id="preview-shell">
@@ -197,6 +199,7 @@
             <textarea id="refine-instruction" class="grow" required maxlength="2000" rows="2" placeholder="Change anything. For example: make the hero bigger, but keep the quiet layout."></textarea>
             <button class="button-primary" type="submit">Apply changes <span aria-hidden="true">↗</span></button>
           </form>
+          <button class="button-text enhance-trigger" type="button" id="enhance-edit">✦ Enhance this edit</button>
           <label class="refine-eye" id="refine-eye"><input type="checkbox" id="refine-screenshot" checked><span>Show the model this screen</span><small id="refine-eye-note">A screenshot of the current version, plus close-ups of parts you picked, goes with the edit.</small></label>
         </section>
         <footer class="workbench-footer"><span>Possibility / Studio</span><span id="workspace-footer-status">Your work is stored on this machine.</span></footer>
@@ -237,6 +240,12 @@
         <h3 class="settings-group">Behavior</h3>
         <label class="checkbox-line"><input id="vision-supported" type="checkbox"><span><b>This model accepts image input</b><small>Selected explicitly by you; the studio does not infer model capabilities.</small></span></label>
         <label class="checkbox-line"><input id="auto-repair" type="checkbox"><span><b>Try one repair after browser checks</b><small>Uses observed browser issues for at most one targeted repair.</small></span></label>
+        <h3 class="settings-group">Review</h3>
+        <label class="checkbox-line"><input id="review-enabled" type="checkbox"><span><b>Review every new version</b><small>An independent model looks at screenshots and grades them against the success criteria. Needs image input.</small></span></label>
+        <label class="checkbox-line"><input id="auto-improve" type="checkbox"><span><b>Improve once when a review fails</b><small>Runs one improve edit automatically. It costs about as much as one edit.</small></span></label>
+        <label class="field-label" for="review-model">Review model <span>Optional</span></label>
+        <input id="review-model" maxlength="200" placeholder="Same as the main model">
+        <p class="field-hint">A different model that accepts images judges more independently.</p>
         <p class="settings-warning" id="settings-warning" role="status"></p>
         <p class="settings-error" id="settings-error" role="alert" hidden></p>
         <div class="settings-actions">
@@ -298,6 +307,82 @@
       <div class="settings-actions">
         <span class="field-hint" id="handoff-summary"></span>
         <a class="button-export" id="handoff-download" href="#" download>Download project <span aria-hidden="true">↓</span></a>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog class="settings-dialog review-dialog" id="review-dialog" data-component="review" aria-labelledby="review-title">
+    <form method="dialog" class="dialog-chrome"><button class="dialog-close" aria-label="Close review">×</button></form>
+    <div class="settings-content review-content">
+      <header class="review-head">
+        <div class="review-score" id="review-score" aria-hidden="true">
+          <svg viewBox="0 0 120 120"><circle class="ring-track" cx="60" cy="60" r="52"></circle><circle class="ring-value" id="review-ring" cx="60" cy="60" r="52"></circle></svg>
+          <b id="review-score-value">–</b><span>of 10</span>
+        </div>
+        <div class="review-head-copy">
+          <p class="overline">Independent review <span id="review-model"></span></p>
+          <h2 id="review-title">Review</h2>
+          <p class="review-verdict" id="review-verdict"></p>
+          <p class="review-summary" id="review-summary"></p>
+          <p class="review-adjusted" id="review-adjusted" hidden></p>
+        </div>
+      </header>
+      <section class="review-block">
+        <h3 class="review-label">What the reviewer saw</h3>
+        <div class="review-frames" id="review-frames"></div>
+      </section>
+      <section class="review-block">
+        <div class="review-label-row">
+          <h3 class="review-label">Success criteria</h3>
+          <button type="button" class="button-text" id="criteria-edit">Edit criteria</button>
+        </div>
+        <div class="criteria-grid" id="criteria-grid"></div>
+        <div class="criteria-editor" id="criteria-editor" hidden>
+          <ul class="criteria-chips" id="criteria-chips"></ul>
+          <form class="criteria-add" id="criteria-add"><input id="criteria-input" maxlength="200" placeholder="Add a criterion, for example: the flower is visible on the card front"><button class="button-secondary" type="submit">Add</button></form>
+          <div class="settings-actions"><span class="field-hint">Criteria apply to every later version of this direction.</span><button type="button" class="button-primary" id="criteria-save">Save criteria</button></div>
+        </div>
+      </section>
+      <section class="review-block">
+        <h3 class="review-label">Craft</h3>
+        <div class="craft-bars" id="craft-bars"></div>
+      </section>
+      <section class="review-block">
+        <h3 class="review-label">Improvements, by visual impact</h3>
+        <div class="improve-grid" id="improve-grid"></div>
+      </section>
+      <section class="review-block" id="review-observed-block" hidden>
+        <h3 class="review-label">Observed in the browser</h3>
+        <ul class="observed-list" id="review-observed"></ul>
+      </section>
+      <p class="settings-error" id="review-error" role="alert" hidden></p>
+      <div class="settings-actions review-actions">
+        <button type="button" class="button-text" id="review-rerun">Review again</button>
+        <button type="button" class="button-primary" id="review-improve">Improve with selected <span aria-hidden="true">↗</span></button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog class="settings-dialog enhance-dialog" id="enhance-dialog" data-component="enhancer" aria-labelledby="enhance-title">
+    <form method="dialog" class="dialog-chrome"><button class="dialog-close" aria-label="Close enhancer">×</button></form>
+    <div class="settings-content">
+      <p class="overline">Taste</p>
+      <h2 id="enhance-title">Enhance</h2>
+      <p class="settings-description" id="enhance-description">Rewrites your words as a creative director would. Your facts and intent stay; the taste gets sharper.</p>
+      <div class="level-switch" role="radiogroup" aria-label="How far to push">
+        <button type="button" role="radio" data-level="subtle" aria-checked="false">Subtle</button>
+        <button type="button" role="radio" data-level="bold" aria-checked="true">Bold</button>
+        <button type="button" role="radio" data-level="extreme" aria-checked="false">Extreme</button>
+      </div>
+      <details class="enhance-original"><summary>Your words</summary><p id="enhance-original"></p></details>
+      <div class="enhance-stage">
+        <p class="enhance-status" id="enhance-status" aria-live="polite"></p>
+        <div class="enhance-output" id="enhance-output" tabindex="0" aria-label="Enhanced text"></div>
+      </div>
+      <p class="settings-error" id="enhance-error" role="alert" hidden></p>
+      <div class="settings-actions">
+        <button type="button" class="button-text" id="enhance-again">Write it again</button>
+        <button type="button" class="button-primary" id="enhance-use" disabled>Use this <span aria-hidden="true">↗</span></button>
       </div>
     </div>
   </dialog>

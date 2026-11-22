@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 import httpx
 from fastapi import FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -40,6 +40,7 @@ from .provider import (
     settings as provider_settings,
     validate_settings,
 )
+from . import enhance as enhance_tools
 from . import handoff as handoff_tools
 from . import skills as skill_tools
 from .store import connect, data_path, init_db, json_dump, json_load, mark_unfinished_interrupted, now
@@ -50,6 +51,7 @@ MAX_ACTIVE_OPERATIONS = 4
 MAX_BRIEF_LENGTH = 5000
 MAX_STEER_LENGTH = 1000
 MAX_INSTRUCTION_LENGTH = 2000
+VIDEO_ROW_REQUEST = "Uploaded video playback"
 STATIC_DIR = Path(__file__).parent / "static"
 
 _DIRECTION_FIELDS = ("title", "thesis", "axis", "benefit", "tradeoff", "behavior_assumption")
@@ -78,6 +80,8 @@ DIRECTIONS_FORMAT = {
                                 "additionalProperties": False,
                             },
                         },
+                        "signature": {"type": "string"},
+                        "techniques": {"type": "array", "minItems": 2, "maxItems": 5, "items": {"type": "string"}},
                         "type": {
                             "type": "object",
                             "properties": {"display": {"type": "string"}, "body": {"type": "string"}},
@@ -85,7 +89,7 @@ DIRECTIONS_FORMAT = {
                             "additionalProperties": False,
                         },
                     },
-                    "required": ["id", *_DIRECTION_FIELDS, "palette", "type"],
+                    "required": ["id", *_DIRECTION_FIELDS, "signature", "techniques", "palette", "type"],
                     "additionalProperties": False,
                 },
             }
@@ -193,6 +197,13 @@ class SkillEditInput(BaseModel):
     skill_md: str = Field(min_length=1, max_length=60000)
 
 
+class EnhanceInput(BaseModel):
+    text: str = Field(min_length=1, max_length=5000)
+    mode: Literal["brief", "edit"]
+    level: Literal["subtle", "bold", "extreme"]
+    revision_id: str | None = Field(default=None, max_length=100)
+
+
 class SettingsInput(BaseModel):
     provider_url: str = Field(max_length=1000)
     model: str = Field(max_length=200)
@@ -203,6 +214,20 @@ class SettingsInput(BaseModel):
     reasoning_effort: Literal["", "low", "medium", "high", "max"] = ""
     auto_repair: bool = True
     request_timeout: int = Field(default=180, ge=30, le=3600)
+    review_model: str | None = Field(default=None, max_length=200)
+    review_enabled: bool | None = None
+    auto_improve: bool | None = None
+
+
+def _review_setting_rows(body: SettingsInput) -> list[tuple[str, str]]:
+    rows = []
+    if body.review_model is not None:
+        rows.append(("review_model", body.review_model.strip()))
+    for name in ("review_enabled", "auto_improve"):
+        value = getattr(body, name)
+        if value is not None:
+            rows.append((name, "true" if value else "false"))
+    return rows
 
 
 def _same_origin(origin: str, request: Request) -> bool:
@@ -461,7 +486,7 @@ async def _run_operation(app: FastAPI, operation_id: str) -> None:
                     checks=outcome["checks"],
                     source_html=outcome["source_html"],
                 )
-                _launch_suggestions(app, revision_id)
+                _after_publish(app, revision_id)
                 return
 
             if kind == "refine":
@@ -511,7 +536,7 @@ async def _run_operation(app: FastAPI, operation_id: str) -> None:
                     checks=outcome["checks"],
                     source_html=outcome["source_html"],
                 )
-                _launch_suggestions(app, revision_id)
+                _after_publish(app, revision_id)
                 return
             if kind == "skill":
                 skill_id, model_name = await _generate_skill(
@@ -715,6 +740,13 @@ def _launch_suggestions(app: FastAPI, revision_id: str) -> None:
     task.add_done_callback(app.state.tasks.discard)
 
 
+def _after_publish(app: FastAPI, revision_id: str) -> None:
+    from .review import launch_after_publish
+
+    _launch_suggestions(app, revision_id)
+    launch_after_publish(app, revision_id)
+
+
 _HEX_COLOR = re.compile(r"#[0-9a-fA-F]{6}")
 _FONT_STACK = re.compile(r"[A-Za-z0-9 ,'\"-]+")
 
@@ -765,8 +797,36 @@ def _clean_direction(card, raw: str | None = None) -> dict:
     type_stacks = _clean_type(card.get("type"))
     if type_stacks:
         cleaned["type"] = type_stacks
+    signature = card.get("signature")
+    if isinstance(signature, str) and signature.strip() and len(signature) <= 400:
+        cleaned["signature"] = signature.strip()
+    techniques = card.get("techniques")
+    if isinstance(techniques, list):
+        kept = [item.strip() for item in techniques if isinstance(item, str) and item.strip() and len(item) <= 80][:5]
+        if kept:
+            cleaned["techniques"] = kept
     cleaned["layout"] = "generated"
     return cleaned
+
+
+def _recent_direction_looks(root: Path, project_id: str, limit: int = 15) -> str:
+    with connect(root) as db:
+        rows = db.execute(
+            "SELECT result_json FROM operations WHERE kind='directions' AND status='succeeded' "
+            "AND project_id != ? ORDER BY created_at DESC LIMIT 8",
+            (project_id,),
+        ).fetchall()
+    looks: list[str] = []
+    for row in rows:
+        for card in (json_load(row["result_json"]) or {}).get("directions", []):
+            if not isinstance(card, dict) or not card.get("title"):
+                continue
+            names = "/".join(str(item.get("name", "")) for item in card.get("palette") or [] if isinstance(item, dict))
+            display = str((card.get("type") or {}).get("display", "")).split(",")[0].strip(" '\"")
+            looks.append(str(card["title"]) + (" (" + ", ".join(part for part in (names, display) if part) + ")" if names or display else ""))
+            if len(looks) >= limit:
+                return "; ".join(looks)
+    return "; ".join(looks)
 
 
 async def _generate_directions(root: Path, config, request_data: dict, operation_id: str) -> tuple[dict, str]:
@@ -800,24 +860,38 @@ async def _generate_directions(root: Path, config, request_data: dict, operation
         if reference:
             user_text += "A reference image exists, but vision is disabled for this model configuration."
         user_content = user_text
+    recent_looks = _recent_direction_looks(root, project["id"])
     prompt = (
-        "Create exactly three materially different creative directions for a browser UI. "
-        "Treat a reference as visual evidence only; do not claim it specifies behavior. "
-        "Use the stated intent and keep each direction specific. "
-        "Return only one JSON object shaped as "
-        '{"directions":[{"id":"short-kebab-id","title":"...","thesis":"...",'
-        '"axis":"...", "benefit":"...", "tradeoff":"...", '
-        '"behavior_assumption":"...", '
-        '"palette":[{"name":"paper","hex":"#f2eee5"},{"name":"surface","hex":"#ffffff"},'
-        '{"name":"ink","hex":"#202b29"},{"name":"signal","hex":"#d9482b"}], '
-        '"type":{"display":"Georgia, \'Times New Roman\', serif","body":"ui-sans-serif, system-ui, sans-serif"}}]}. '
-        "Give every direction a palette of 4 to 6 named colors as #rrggbb, ordered background, surface, ink, "
-        "then accents. Use short color names such as paper, ink, signal. Give every direction a font pairing "
-        "of display and body stacks. Use only locally installed system font stacks that end with a generic "
-        "family, such as \"Georgia, 'Times New Roman', serif\", \"ui-sans-serif, system-ui, sans-serif\" or "
-        "\"ui-monospace, Menlo, monospace\". The preview blocks web fonts. "
-        "For every behavior assumption, explicitly say it is inferred and editable. "
-        "If no behavior assumption applies, say so."
+        "You are the creative director for exactly one project. Treat this brief as one of one: nothing you "
+        "made for other projects applies here, and there is no house style.\n"
+        "Before you write anything, reason it through. What world is this from? Who is it for, and what do "
+        "they already find beautiful? What are the genre's conventions, its canon, its materials, its "
+        "vocabulary, its best existing work, and the cliches to escape? What would make an expert in this "
+        "niche stop and stare?\n"
+        "Then create exactly three materially different directions for a browser experience. Make them "
+        "differ on real axes, such as art direction, interaction model, narrative, and rendering technique, "
+        "not just color. Aim for the most ambitious, exceptional result that can still be built well in one "
+        "standalone HTML file with inline CSS and JavaScript and no network: Three.js WebGL with custom "
+        "shaders and post-processing, Canvas 2D generative drawing, SVG filters and morphing, CSS 3D "
+        "transforms, scroll-driven and pointer-driven motion, physics, and the Web Audio API are all available. "
+        "Give each direction one named signature move, plus the 2 to 5 techniques it relies on.\n"
+        "Treat a reference as visual evidence only; do not claim it specifies behavior. Keep the stated intent.\n"
+        "Palette: 4 to 6 colors as #rrggbb, ordered background, surface, text, then accents. Name each color "
+        "after something in this project's own world, never with generic role words. Type: a display and a "
+        "body font stack built from families installed on common desktop systems, each ending with a generic "
+        "family, chosen for this niche. The preview blocks web fonts. Vary the type across the three directions.\n"
+        "Avoid falling back to a default look such as a terminal or phosphor screen, a cockpit HUD, or "
+        "paper-and-ink editorial, unless this brief truly calls for it.\n"
+        + (
+            "These looks were used recently in other projects. Do not repeat them unless this brief demands it: "
+            + recent_looks + ".\n"
+            if recent_looks else ""
+        )
+        + "For every behavior assumption, say that it is inferred and editable. If none applies, say so.\n"
+        "Return only one JSON object with a directions array of three objects. Each has the keys id (short "
+        "kebab-case), title, thesis, axis, benefit, tradeoff, behavior_assumption, signature, techniques "
+        "(array of short strings), palette (array of objects with name and hex), and type (object with "
+        "display and body)."
     )
     live.start(operation_id, "generating", min(config.code_max_tokens, 32000))
     response = await chat_completion(
@@ -865,7 +939,7 @@ def _export_document(root: Path, revision: dict) -> str:
         revision["source_html"],
         json_load(revision["assets_json"]) or [],
         vendor_path=STATIC_DIR / "vendor" / "studio-three.js",
-        needs_asset=any(item.get("status") == "needs_asset" for item in requirements),
+        needs_asset=_video_notice(requirements),
     )
 
 
@@ -984,7 +1058,7 @@ async def _generate_skill(root: Path, config, operation_id: str, request_data: d
                 source,
                 revision_assets,
                 vendor_path=STATIC_DIR / "vendor" / "studio-three.js",
-                needs_asset=any(item.get("status") == "needs_asset" for item in requirements),
+                needs_asset=_video_notice(requirements),
             )
         )
         image, reason = await screenshot_page(page)
@@ -1387,6 +1461,13 @@ def _strip_video_elements(source: str) -> str:
     return re.sub(r"(?is)<video\b[^>]*/\s*>", "", source)
 
 
+def _video_notice(requirements: list[dict[str, Any]]) -> str:
+    for item in requirements:
+        if item.get("request") == VIDEO_ROW_REQUEST and item.get("status") == "needs_asset":
+            return str(item.get("detail") or "This request needs a compatible video asset before it can play.")
+    return ""
+
+
 def _feature_report(
     model_requirements: list[dict[str, Any]],
     source: str,
@@ -1411,11 +1492,21 @@ def _feature_report(
         desktop = checks.get("desktop") or {}
         narrow = checks.get("narrow") or {}
         uses_three = bool(re.search(r"(?i)THREE\s*\.\s*WebGLRenderer", source))
+        visuals = [(view.get("visual") or {}) for view in (desktop, narrow)]
+        blank_canvases = sum(visual.get("blank_canvases", 0) for visual in visuals)
+        fallback_seen = any(visual.get("fallback_text") for visual in visuals)
         webgl_seen = bool((desktop.get("webgl_context_count") or 0) + (narrow.get("webgl_context_count") or 0))
         if not uses_three:
             status, detail = "unsupported", "No Three.js WebGLRenderer is present in the saved source."
         elif checks.get("status") == "unavailable":
             status, detail = "implemented", "Source invokes Three.js; runtime browser evidence is unavailable."
+        elif webgl_seen and (blank_canvases or fallback_seen):
+            observed = []
+            if blank_canvases:
+                observed.append(f"{blank_canvases} blank canvas(es)")
+            if fallback_seen:
+                observed.append("fallback text")
+            status, detail = "unsupported", "A WebGL context was created but the browser checks observed " + " and ".join(observed) + "."
         elif checks.get("status") == "failed":
             status, detail = "unsupported", "The browser check failed; see the observed errors below."
         elif webgl_seen:
@@ -1443,7 +1534,7 @@ def _feature_report(
                 status, detail = "implemented", "Browser checks observed a ready video element."
             else:
                 status, detail = "unsupported", "Browser checks did not observe a ready video element."
-        requirements.append({"request": "Uploaded video playback", "status": status, "detail": detail})
+        requirements.append({"request": VIDEO_ROW_REQUEST, "status": status, "detail": detail})
     return requirements
 
 
@@ -1517,6 +1608,9 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
     app = FastAPI(title="Possibility Studio", docs_url=None, redoc_url=None, lifespan=lifespan)
     app.state.data_dir = root
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+    from .review import register_routes
+
+    register_routes(app)
 
     @app.exception_handler(RequestValidationError)
     async def safe_validation_error(request: Request, exc: RequestValidationError):
@@ -1579,6 +1673,9 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
             "reasoning_effort": config.reasoning_effort,
             "auto_repair": config.auto_repair,
             "request_timeout": config.request_timeout,
+            "review_model": config.review_model,
+            "review_enabled": config.review_enabled,
+            "auto_improve": config.auto_improve,
             "key_configured": bool(config.api_key),
             "ready": config.ready,
             "presets": PROVIDER_PRESETS,
@@ -1634,6 +1731,7 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
                 ("reasoning_effort", body.reasoning_effort),
                 ("auto_repair", "true" if body.auto_repair else "false"),
                 ("request_timeout", str(body.request_timeout)),
+                *_review_setting_rows(body),
             ):
                 db.execute(
                     "INSERT INTO settings(key,value) VALUES(?,?) "
@@ -2406,7 +2504,7 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
             revision["source_html"],
             revision_assets,
             vendor_path=STATIC_DIR / "vendor" / "studio-three.js",
-            needs_asset=any(item.get("status") == "needs_asset" for item in requirements),
+            needs_asset=_video_notice(requirements),
         )
         html = preview_html(html)
         return HTMLResponse(
@@ -2585,6 +2683,30 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
                 "Content-Disposition": 'attachment; filename="' + slug + '-project.zip"',
                 "Cache-Control": "no-store",
             },
+        )
+
+    @app.post("/api/enhance")
+    async def enhance(body: EnhanceInput, request: Request):
+        root = request.app.state.data_dir
+        config = provider_settings(root)
+        if not config.ready:
+            raise HTTPException(409, "No provider is configured. Open Provider settings, choose a provider and model, then try again.")
+        text = body.text.strip()
+        if not text:
+            raise HTTPException(422, "Add some text to enhance.")
+        context = ""
+        if body.mode == "edit" and body.revision_id:
+            revision = _get_revision(root, body.revision_id)
+            if not revision:
+                raise HTTPException(404, "That version was not found.")
+            direction = json_load(_alternative_direction(root, revision["alternative_id"])) or {}
+            instructions = [item["instruction"] for item in _revision_lineage(root, revision)]
+            context = enhance_tools.grounding(direction, revision["source_html"], instructions)
+        messages = enhance_tools.build_messages(body.mode, body.level, text, context)
+        return StreamingResponse(
+            enhance_tools.stream(config, messages),
+            media_type="application/x-ndjson",
+            headers={"Cache-Control": "no-store"},
         )
 
     return app

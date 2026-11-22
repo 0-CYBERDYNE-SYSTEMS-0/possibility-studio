@@ -174,7 +174,7 @@ def test_handoff_exports_asset_snapshot_with_manifest(client, monkeypatch):
     ).json()
 
     async def with_asset(config, messages, *, max_tokens, **_):
-        if "creative director" in messages[0]["content"]:
+        if "creative director" in messages[0]["content"] and "exactly three materially different" not in messages[0]["content"]:
             return {"content": json.dumps({"suggestions": []}), "model": config.model}
         if "exactly three materially different" in messages[0]["content"]:
             return {"content": directions_payload(), "model": config.model}

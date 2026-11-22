@@ -140,6 +140,33 @@ def init_db(root: Path) -> None:
             );
             CREATE INDEX IF NOT EXISTS skill_revision_created
                 ON skills(revision_id, created_at DESC);
+            CREATE TABLE IF NOT EXISTS reviews (
+                id TEXT PRIMARY KEY,
+                revision_id TEXT NOT NULL REFERENCES revisions(id),
+                alternative_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                error TEXT,
+                model TEXT,
+                score REAL,
+                verdict TEXT,
+                summary TEXT,
+                criteria_json TEXT,
+                craft_json TEXT,
+                improvements_json TEXT,
+                metrics_json TEXT,
+                shots_json TEXT,
+                adjusted_json TEXT,
+                auto_improve_operation_id TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS review_revision_created
+                ON reviews(revision_id, created_at DESC);
+            CREATE TABLE IF NOT EXISTS alternative_criteria (
+                alternative_id TEXT PRIMARY KEY,
+                criteria_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
             """
         )
         operation_columns = {
@@ -195,6 +222,16 @@ def mark_unfinished_interrupted(root: Path) -> int:
                 suggestions_error = 'The server restarted before the suggestions finished.'
             WHERE suggestions_status = 'pending'
             """
+        )
+        db.execute(
+            """
+            UPDATE reviews
+            SET status = 'failed',
+                error = 'The studio restarted before the review finished.',
+                updated_at = ?
+            WHERE status IN ('pending', 'running')
+            """,
+            (stamp,),
         )
         return cursor.rowcount
 

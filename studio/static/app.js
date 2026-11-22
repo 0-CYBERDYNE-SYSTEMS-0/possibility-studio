@@ -650,6 +650,24 @@
       footer.append(wait);
     }
     card.append(axis, title, thesis);
+    if (direction.signature) {
+      const signature = document.createElement("p");
+      signature.className = "card-signature";
+      const lead = document.createElement("b");
+      lead.textContent = "Signature · ";
+      signature.append(lead, document.createTextNode(direction.signature));
+      card.append(signature);
+    }
+    if (Array.isArray(direction.techniques) && direction.techniques.length) {
+      const list = document.createElement("ul");
+      list.className = "card-techniques";
+      for (const technique of direction.techniques) {
+        const item = document.createElement("li");
+        item.textContent = technique;
+        list.append(item);
+      }
+      card.append(list);
+    }
     if (style.children.length) card.append(style);
     card.append(points, inference, footer);
     return card;
@@ -1109,6 +1127,9 @@
       clearTargets();
       $("#prototype-frame").src = revision.preview_url + "?v=" + encodeURIComponent(revision.created_at);
       $("#export-link").href = revision.export_url;
+      state.review = null;
+      $("#review-chip").hidden = true;
+      loadReview(revision.id);
       $("#preview-tab").classList.add("active");
       $("#preview-tab").setAttribute("aria-selected", "true");
       $("#source-tab").classList.remove("active");
@@ -1643,6 +1664,9 @@
     $("#key-state").textContent = state.settings.key_configured ? "Saved on this machine" : "Not configured";
     $("#vision-supported").checked = Boolean(state.settings.vision_supported);
     $("#auto-repair").checked = state.settings.auto_repair !== false;
+    $("#review-enabled").checked = state.settings.review_enabled !== false;
+    $("#auto-improve").checked = Boolean(state.settings.auto_improve);
+    $("#review-model").value = state.settings.review_model || "";
     $("#settings-warning").textContent = state.settings.configuration_error || "";
     $("#settings-error").hidden = true;
     $("#clear-key-button").disabled = !state.settings.key_configured;
@@ -1666,6 +1690,9 @@
       reasoning_effort: $("#reasoning-effort").value,
       vision_supported: $("#vision-supported").checked,
       auto_repair: $("#auto-repair").checked,
+      review_enabled: $("#review-enabled").checked,
+      auto_improve: $("#auto-improve").checked,
+      review_model: $("#review-model").value.trim(),
       clear_api_key: state.clearKeyNext,
     };
     const key = $("#provider-key").value;
@@ -1859,6 +1886,393 @@
     $("#zoom-in").addEventListener("click", () => { index = Math.min(ZOOM_STEPS.length - 1, index + 1); apply(); });
     $("#zoom-reset").addEventListener("click", () => { index = ZOOM_STEPS.indexOf(1); apply(); });
     apply();
+  }
+
+const VERDICTS = { ship: "Ready to ship", improve: "Worth improving", broken: "Broken" };
+
+  async function fetchReview(revisionId) {
+    const response = await fetch("/api/revisions/" + encodeURIComponent(revisionId) + "/review", { credentials: "same-origin" });
+    if (response.status === 404) return null;
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(payload.detail || "The review could not be loaded.");
+    return payload;
+  }
+
+  async function loadReview(revisionId) {
+    clearTimeout(state.reviewTimer);
+    if (!revisionId) return;
+    let review = null;
+    try {
+      review = await fetchReview(revisionId);
+    } catch {
+      review = null;
+    }
+    if (state.activeRevisionId !== revisionId) return;
+    state.review = review;
+    drawReviewChip(review);
+    if (review && ["pending", "running"].includes(review.status)) {
+      state.reviewTimer = setTimeout(() => loadReview(revisionId), 3000);
+    } else if (review && review.status === "ready" && $("#review-dialog").open) {
+      drawReview(review);
+    }
+  }
+
+  function drawReviewChip(review) {
+    const chip = $("#review-chip");
+    const vision = Boolean(state.settings.vision_supported);
+    chip.className = "review-chip";
+    if (!review) {
+      chip.hidden = !vision;
+      chip.textContent = "Review this version";
+      return;
+    }
+    chip.hidden = false;
+    if (["pending", "running"].includes(review.status)) {
+      chip.classList.add("is-pending");
+      chip.textContent = "Reviewing…";
+    } else if (review.status === "failed") {
+      chip.classList.add("is-failed");
+      chip.textContent = "Review failed · retry";
+      chip.title = review.error || "";
+    } else {
+      chip.classList.add("is-" + review.verdict);
+      chip.textContent = (VERDICTS[review.verdict] || "Reviewed") + " · " + Number(review.score).toFixed(1);
+      chip.title = review.summary || "";
+    }
+  }
+
+  async function startReview() {
+    const revisionId = state.activeRevisionId;
+    if (!revisionId) return;
+    try {
+      await api("/api/revisions/" + encodeURIComponent(revisionId) + "/review", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+    } catch (error) {
+      showToast(error.message);
+    }
+    loadReview(revisionId);
+  }
+
+  function element(tag, className, text) {
+    const item = document.createElement(tag);
+    if (className) item.className = className;
+    if (text !== undefined && text !== null) item.textContent = text;
+    return item;
+  }
+
+  function drawReview(review) {
+    state.reviewShown = review;
+    const score = Math.max(0, Math.min(10, Number(review.score) || 0));
+    $("#review-score-value").textContent = score.toFixed(1);
+    const ring = $("#review-ring");
+    const circumference = 2 * Math.PI * 52;
+    ring.style.strokeDasharray = String(circumference);
+    ring.style.strokeDashoffset = String(circumference);
+    $("#review-score").dataset.verdict = review.verdict || "";
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      ring.style.strokeDashoffset = String(circumference * (1 - score / 10));
+    }));
+    $("#review-model").textContent = review.model ? "· " + review.model : "";
+    $("#review-title").textContent = VERDICTS[review.verdict] || "Review";
+    $("#review-verdict").textContent = (review.criteria || []).filter((item) => item.status === "pass").length
+      + " of " + (review.criteria || []).length + " criteria pass";
+    $("#review-summary").textContent = review.summary || "";
+    const adjusted = review.adjusted || [];
+    $("#review-adjusted").hidden = !adjusted.length;
+    $("#review-adjusted").textContent = adjusted.length
+      ? "Score adjusted by observed facts: " + adjusted.map((item) => typeof item === "string" ? item : item.reason || JSON.stringify(item)).join(" · ")
+      : "";
+
+    $("#review-frames").replaceChildren(...(review.shots || []).map((shot, index) => {
+      const figure = element("figure", "review-frame" + (/390|narrow|phone/i.test(shot.label) ? " is-phone" : ""));
+      figure.style.animationDelay = index * 90 + "ms";
+      const bar = element("div", "frame-bar");
+      bar.append(element("i"), element("i"), element("i"), element("span", "", shot.label));
+      const image = element("img");
+      image.src = shot.url;
+      image.alt = shot.label;
+      image.loading = "lazy";
+      figure.append(bar, image);
+      figure.tabIndex = 0;
+      const toggle = () => figure.classList.toggle("is-zoomed");
+      figure.addEventListener("click", toggle);
+      figure.addEventListener("keydown", (event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); toggle(); } });
+      return figure;
+    }));
+
+    const icons = { pass: "✓", partial: "◐", fail: "✕", unclear: "?" };
+    $("#criteria-grid").replaceChildren(...(review.criteria || []).map((criterion, index) => {
+      const card = element("article", "criterion-card is-" + criterion.status);
+      card.style.animationDelay = index * 50 + "ms";
+      const head = element("div", "criterion-head");
+      head.append(element("span", "criterion-icon", icons[criterion.status] || "?"), element("p", "criterion-text", criterion.text));
+      const evidence = element("p", "criterion-evidence", criterion.evidence || "");
+      const meta = element("div", "criterion-meta");
+      meta.append(element("span", "", [criterion.area, criterion.source].filter(Boolean).join(" · ")));
+      const pick = element("label", "pick");
+      const box = element("input");
+      box.type = "checkbox";
+      box.dataset.criterion = criterion.id;
+      box.checked = ["fail", "partial"].includes(criterion.status);
+      box.disabled = criterion.status === "pass";
+      pick.append(box, element("span", "", "Fix"));
+      meta.append(pick);
+      card.append(head, evidence, meta);
+      return card;
+    }));
+
+    $("#craft-bars").replaceChildren(...(review.craft || []).map((item, index) => {
+      const row = element("div", "craft-row");
+      const fill = element("span", "craft-fill");
+      const bar = element("div", "craft-bar");
+      bar.append(fill);
+      row.append(element("b", "", item.dimension), bar, element("span", "craft-score", item.score + "/5"), element("p", "craft-note", item.note || ""));
+      setTimeout(() => { fill.style.width = (Number(item.score) / 5) * 100 + "%"; }, 120 + index * 70);
+      return row;
+    }));
+
+    $("#improve-grid").replaceChildren(...(review.improvements || []).map((item, index) => {
+      const card = element("article", "improve-card is-" + item.impact);
+      card.style.animationDelay = index * 60 + "ms";
+      const top = element("div", "improve-top");
+      top.append(element("span", "impact", item.impact + " impact"));
+      const pick = element("label", "pick");
+      const box = element("input");
+      box.type = "checkbox";
+      box.dataset.improvement = String(item.index ?? index);
+      box.checked = item.impact === "high";
+      pick.append(box, element("span", "", "Apply"));
+      top.append(pick);
+      card.append(top, element("h4", "", item.title), element("p", "", item.change));
+      return card;
+    }));
+
+    const observed = observedLines(review.metrics);
+    $("#review-observed-block").hidden = !observed.length;
+    $("#review-observed").replaceChildren(...observed.map((line) => element("li", "", line)));
+    $("#review-error").hidden = true;
+    drawCriteriaChips(review.criteria || []);
+  }
+
+  function observedLines(metrics) {
+    if (!metrics || typeof metrics !== "object") return [];
+    const lines = [];
+    for (const [name, view] of Object.entries(metrics)) {
+      const visual = view && view.visual ? view.visual : null;
+      if (visual) {
+        if (visual.blank_canvases) lines.push(name + ": " + visual.blank_canvases + " blank canvas" + (visual.blank_canvases > 1 ? "es" : ""));
+        for (const text of visual.fallback_text || []) lines.push(name + ": fallback text “" + text + "”");
+        if ((visual.clipped_text || []).length) lines.push(name + ": " + visual.clipped_text.length + " clipped text element(s)");
+        if ((visual.low_contrast || []).length) lines.push(name + ": " + visual.low_contrast.length + " low-contrast text element(s)");
+      }
+    }
+    const interaction = metrics.interaction;
+    if (interaction && Array.isArray(interaction.clicked)) {
+      interaction.clicked.forEach((label, index) => {
+        lines.push("Clicked “" + label + "”: " + ((interaction.changed || [])[index] ? "the page changed" : "no visible change"));
+      });
+      for (const error of interaction.errors || []) lines.push("Click error: " + error);
+    }
+    return lines;
+  }
+
+  function drawCriteriaChips(criteria) {
+    state.criteriaDraft = criteria.map((item) => ({ text: item.text, source: item.source || "user" }));
+    renderCriteriaChips();
+  }
+
+  function renderCriteriaChips() {
+    $("#criteria-chips").replaceChildren(...state.criteriaDraft.map((item, index) => {
+      const chip = element("li", "criteria-chip");
+      chip.append(element("span", "", item.text));
+      chip.append(makeButton("criteria-remove", "×", () => {
+        state.criteriaDraft.splice(index, 1);
+        renderCriteriaChips();
+      }));
+      chip.lastChild.setAttribute("aria-label", "Remove criterion: " + item.text);
+      return chip;
+    }));
+  }
+
+  async function openReview() {
+    const review = state.review;
+    if (!review || review.status === "failed") return startReview();
+    if (review.status !== "ready") return showToast("The review is still running.");
+    $("#criteria-editor").hidden = true;
+    drawReview(review);
+    $("#review-dialog").showModal();
+  }
+
+  function setupReview() {
+    const dialog = $("#review-dialog");
+    $("#review-chip").addEventListener("click", openReview);
+    dialog.addEventListener("click", (event) => { if (event.target === dialog) dialog.close(); });
+    $("#review-rerun").addEventListener("click", () => { dialog.close(); startReview(); });
+    $("#criteria-edit").addEventListener("click", () => { $("#criteria-editor").hidden = !$("#criteria-editor").hidden; });
+    $("#criteria-add").addEventListener("submit", (event) => {
+      event.preventDefault();
+      const text = $("#criteria-input").value.trim();
+      if (!text) return;
+      state.criteriaDraft.push({ text, source: "user" });
+      $("#criteria-input").value = "";
+      renderCriteriaChips();
+    });
+    $("#criteria-save").addEventListener("click", async () => {
+      const alternativeId = state.revision && state.revision.alternative_id;
+      if (!alternativeId) return;
+      try {
+        await api("/api/alternatives/" + encodeURIComponent(alternativeId) + "/criteria", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ criteria: state.criteriaDraft }),
+        });
+        showToast("Criteria saved. Review again to grade them.");
+        $("#criteria-editor").hidden = true;
+      } catch (error) {
+        $("#review-error").textContent = error.message;
+        $("#review-error").hidden = false;
+      }
+    });
+    $("#review-improve").addEventListener("click", async () => {
+      const review = state.reviewShown;
+      const revisionId = state.activeRevisionId;
+      if (!review || !revisionId) return;
+      const criterionIds = [...document.querySelectorAll("#criteria-grid input[data-criterion]:checked")].map((box) => box.dataset.criterion);
+      const improvementIndexes = [...document.querySelectorAll("#improve-grid input[data-improvement]:checked")].map((box) => Number(box.dataset.improvement));
+      dialog.close();
+      state.refineInstruction = "Improve from the independent review";
+      await startRequest({
+        path: "/api/revisions/" + encodeURIComponent(revisionId) + "/improve",
+        body: { review_id: review.id, improvement_indexes: improvementIndexes, criterion_ids: criterionIds },
+        slot: state.projectId + ":improve:" + review.id + ":" + hashText(criterionIds.join("|") + "/" + improvementIndexes.join("|")),
+        kind: "refine",
+      });
+    });
+  }
+
+  function setupEnhancer() {
+    const dialog = $("#enhance-dialog");
+    const output = $("#enhance-output");
+    const status = $("#enhance-status");
+    let target = null;
+    let mode = "brief";
+    let text = "";
+    let level = localStorage.getItem("studio-enhance-level") || "bold";
+    let controller = null;
+    let result = "";
+
+    const levelButtons = [...dialog.querySelectorAll("[data-level]")];
+    const markLevel = () => levelButtons.forEach((button) => button.setAttribute("aria-checked", String(button.dataset.level === level)));
+    markLevel();
+    levelButtons.forEach((button) => button.addEventListener("click", () => {
+      level = button.dataset.level;
+      localStorage.setItem("studio-enhance-level", level);
+      markLevel();
+      run();
+    }));
+
+    const fail = (message) => {
+      $("#enhance-error").textContent = message;
+      $("#enhance-error").hidden = false;
+      status.textContent = "";
+    };
+
+    const handle = (event) => {
+      if (event.type === "thinking") {
+        status.textContent = "Thinking it through · " + event.chunks;
+      } else if (event.type === "delta") {
+        status.textContent = "Writing";
+        result += event.text;
+        const piece = element("span", "enhance-new", event.text);
+        output.append(piece);
+        output.scrollTop = output.scrollHeight;
+      } else if (event.type === "done") {
+        result = event.text;
+        output.textContent = result;
+        output.contentEditable = "true";
+        status.textContent = "Ready. Edit it here or use it as is.";
+        $("#enhance-use").disabled = false;
+      } else if (event.type === "error") {
+        fail(event.message);
+      }
+    };
+
+    async function run() {
+      if (controller) controller.abort();
+      controller = new AbortController();
+      result = "";
+      output.replaceChildren();
+      output.contentEditable = "false";
+      output.classList.add("is-streaming");
+      $("#enhance-use").disabled = true;
+      $("#enhance-error").hidden = true;
+      status.textContent = "Starting";
+      try {
+        const response = await fetch("/api/enhance", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text, mode, level, revision_id: mode === "edit" ? state.activeRevisionId : undefined }),
+          signal: controller.signal,
+        });
+        if (!response.ok) {
+          const payload = await response.json().catch(() => ({}));
+          throw new Error(typeof payload.detail === "string" ? payload.detail : "The enhancer request failed (" + response.status + ").");
+        }
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          let index;
+          while ((index = buffer.indexOf("\n")) >= 0) {
+            const line = buffer.slice(0, index).trim();
+            buffer = buffer.slice(index + 1);
+            if (line) handle(JSON.parse(line));
+          }
+        }
+      } catch (error) {
+        if (error.name !== "AbortError") fail(error.message);
+      } finally {
+        output.classList.remove("is-streaming");
+      }
+    }
+
+    const open = (field, nextMode) => {
+      const value = field.value.trim();
+      if (!value) {
+        showToast("Write a few words first, then enhance them.");
+        field.focus();
+        return;
+      }
+      target = field;
+      mode = nextMode;
+      text = value;
+      $("#enhance-original").textContent = value;
+      $("#enhance-title").textContent = mode === "edit" ? "Enhance this edit" : "Enhance the brief";
+      dialog.showModal();
+      run();
+    };
+
+    $("#enhance-brief").addEventListener("click", () => open($("#project-brief"), "brief"));
+    $("#enhance-edit").addEventListener("click", () => open($("#refine-instruction"), "edit"));
+    $("#enhance-again").addEventListener("click", run);
+    $("#enhance-use").addEventListener("click", () => {
+      const value = output.innerText.trim() || result;
+      dialog.close();
+      if (target && value) {
+        setField(target, value.slice(0, Number(target.maxLength) > 0 ? Number(target.maxLength) : value.length));
+        fitField(target);
+        target.focus();
+      }
+    });
+    dialog.addEventListener("close", () => { if (controller) controller.abort(); });
+    dialog.addEventListener("click", (event) => { if (event.target === dialog) dialog.close(); });
   }
 
   function setupSkillExport() {
@@ -2139,6 +2553,8 @@
     });
     setupSkillExport();
     setupProjectExport();
+    setupReview();
+    setupEnhancer();
     setupBuildView();
     state.board = window.StudioBoard.create($("#board-panel"));
     window.addEventListener("resize", () => state.board.refit());
