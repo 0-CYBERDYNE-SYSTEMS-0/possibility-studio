@@ -376,16 +376,22 @@ def scrub_secret_lines(text: str, markers: list[str]) -> str:
     return "\n".join(line for line in text.split("\n") if not has_secret(line, markers))
 
 
+def bundle_files(root: Path, skill_md: str, files: dict[str, Any]) -> dict[str, bytes]:
+    result = {"SKILL.md": skill_md.encode("utf-8")}
+    for bundle_path, entry in files.items():
+        if entry["kind"] == "text":
+            result[bundle_path] = entry["text"].encode("utf-8")
+            continue
+        file_path = root / entry["path"]
+        if not file_path.resolve().is_relative_to(root.resolve()):
+            raise ValueError("A saved bundle file path is invalid.")
+        result[bundle_path] = file_path.read_bytes()
+    return result
+
+
 def build_zip(root: Path, name: str, skill_md: str, files: dict[str, Any]) -> bytes:
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr(name + "/SKILL.md", skill_md)
-        for bundle_path, entry in files.items():
-            if entry["kind"] == "text":
-                archive.writestr(name + "/" + bundle_path, entry["text"])
-                continue
-            file_path = root / entry["path"]
-            if not file_path.resolve().is_relative_to(root.resolve()):
-                raise ValueError("A saved bundle file path is invalid.")
-            archive.writestr(name + "/" + bundle_path, file_path.read_bytes())
+        for bundle_path, data in bundle_files(root, skill_md, files).items():
+            archive.writestr(name + "/" + bundle_path, data)
     return buffer.getvalue()

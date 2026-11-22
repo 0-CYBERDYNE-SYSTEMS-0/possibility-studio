@@ -1877,6 +1877,55 @@
     });
   }
 
+  function handoffUrl() {
+    const params = new URLSearchParams({
+      history: String($("#handoff-history").checked),
+      versions: String($("#handoff-versions").checked),
+      reference: String($("#handoff-reference").checked && !$("#handoff-reference").disabled),
+    });
+    if ($("#handoff-skill").value) params.set("skill_id", $("#handoff-skill").value);
+    return "/api/revisions/" + encodeURIComponent(state.activeRevisionId) + "/handoff?" + params;
+  }
+
+  function setupProjectExport() {
+    const dialog = $("#handoff-dialog");
+    $("#export-project").addEventListener("click", openProjectExport);
+    for (const id of ["handoff-history", "handoff-versions", "handoff-reference", "handoff-skill"]) {
+      $("#" + id).addEventListener("change", () => { $("#handoff-download").href = handoffUrl(); });
+    }
+    dialog.addEventListener("click", (event) => {
+      if (event.target === dialog) dialog.close();
+    });
+  }
+
+  async function openProjectExport() {
+    const revisionId = state.activeRevisionId;
+    if (!revisionId) return;
+    const select = $("#handoff-skill");
+    select.replaceChildren(new Option("No skill", ""));
+    $("#handoff-error").hidden = true;
+    $("#handoff-skill-hint").textContent = "";
+    $("#handoff-download").href = handoffUrl();
+    $("#handoff-dialog").showModal();
+    try {
+      const options = await api("/api/revisions/" + encodeURIComponent(revisionId) + "/handoff-options");
+      if (state.activeRevisionId !== revisionId) return;
+      $("#handoff-reference").disabled = !options.has_reference;
+      $("#handoff-summary").textContent = options.versions + (options.versions === 1 ? " version" : " versions") + " in this line";
+      for (const skill of options.skills) {
+        select.append(new Option(skill.name + " · " + relativeTime(skill.created_at), skill.id));
+      }
+      if (options.skills.length) select.value = options.skills[0].id;
+      $("#handoff-skill-hint").textContent = options.skills.length
+        ? "The newest skill is included. An agent can follow it to make new pieces in this style."
+        : "No skill yet. Use Export skill first if you want style guidance in the project.";
+      $("#handoff-download").href = handoffUrl();
+    } catch (error) {
+      $("#handoff-error").textContent = error.message;
+      $("#handoff-error").hidden = false;
+    }
+  }
+
   async function openSkillExport() {
     const revisionId = state.activeRevisionId;
     if (!revisionId) return;
@@ -2075,6 +2124,7 @@
     setupInspector();
     setupZoom();
     setupSkillExport();
+    setupProjectExport();
     setupBuildView();
     state.board = window.StudioBoard.create($("#board-panel"));
     window.addEventListener("resize", () => state.board.refit());

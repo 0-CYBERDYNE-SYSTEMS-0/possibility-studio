@@ -153,6 +153,7 @@
               <button class="source-tab fullscreen-button" id="fullscreen-button" type="button">Fullscreen</button>
               <button class="source-tab" id="open-details" type="button">Details</button>
               <button class="source-tab" id="export-skill" type="button">Export skill</button>
+              <button class="source-tab" id="export-project" type="button">Export project</button>
               <a class="button-export" id="export-link" href="#" download>Export HTML <span aria-hidden="true">↓</span></a>
             </div>
           </div>
@@ -276,6 +277,27 @@
           <a class="button-export" id="skill-download" href="#" download>Download bundle <span aria-hidden="true">↓</span></a>
         </div>
       </section>
+    </div>
+  </dialog>
+
+  <dialog class="settings-dialog skill-dialog" id="handoff-dialog" data-component="project-export" aria-labelledby="handoff-title">
+    <form method="dialog" class="dialog-chrome"><button class="dialog-close" aria-label="Close project export">×</button></form>
+    <div class="settings-content">
+      <p class="overline">Export</p>
+      <h2 id="handoff-title">Export project</h2>
+      <p class="settings-description">Packs this version as a project another developer or coding agent can open and keep building: the runnable page, an AGENTS.md handoff with its structure, design system, status and history, and a check script.</p>
+      <h3 class="settings-group">Include</h3>
+      <label class="checkbox-line"><input id="handoff-history" type="checkbox" checked><span><b>Brief and edit history</b><small>Your brief, the chosen direction and every edit instruction, with each version's report.</small></span></label>
+      <label class="checkbox-line"><input id="handoff-versions" type="checkbox"><span><b>Every earlier version</b><small>Adds versions/v01.html onward so changes can be compared.</small></span></label>
+      <label class="checkbox-line"><input id="handoff-reference" type="checkbox"><span><b>Reference image</b><small>The image attached to this study.</small></span></label>
+      <label class="field-label" for="handoff-skill">Skill guidance</label>
+      <select id="handoff-skill"><option value="">No skill</option></select>
+      <p class="field-hint" id="handoff-skill-hint"></p>
+      <p class="settings-error" id="handoff-error" role="alert" hidden></p>
+      <div class="settings-actions">
+        <span class="field-hint" id="handoff-summary"></span>
+        <a class="button-export" id="handoff-download" href="#" download>Download project <span aria-hidden="true">↓</span></a>
+      </div>
     </div>
   </dialog>
 

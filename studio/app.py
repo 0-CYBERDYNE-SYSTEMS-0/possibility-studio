@@ -40,6 +40,7 @@ from .provider import (
     settings as provider_settings,
     validate_settings,
 )
+from . import handoff as handoff_tools
 from . import skills as skill_tools
 from .store import connect, data_path, init_db, json_dump, json_load, mark_unfinished_interrupted, now
 
@@ -847,6 +848,17 @@ def _revision_lineage(root: Path, revision: dict) -> list[dict]:
         parent_id = current["parent_revision_id"]
         current = _get_revision(root, parent_id) if parent_id else None
     return list(reversed(chain))
+
+
+def _export_document(root: Path, revision: dict) -> str:
+    requirements = json_load(revision["requirements_json"]) or []
+    return render_assets(
+        root,
+        revision["source_html"],
+        json_load(revision["assets_json"]) or [],
+        vendor_path=STATIC_DIR / "vendor" / "studio-three.js",
+        needs_asset=any(item.get("status") == "needs_asset" for item in requirements),
+    )
 
 
 def _skill_secret_markers(root: Path, config) -> list[str]:
@@ -2380,15 +2392,7 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
         revision = _get_revision(request.app.state.data_dir, revision_id)
         if not revision:
             raise HTTPException(404, "Revision not found.")
-        revision_assets = json_load(revision["assets_json"]) or []
-        requirements = json_load(revision["requirements_json"]) or []
-        html = render_assets(
-            request.app.state.data_dir,
-            revision["source_html"],
-            revision_assets,
-            vendor_path=STATIC_DIR / "vendor" / "studio-three.js",
-            needs_asset=any(item.get("status") == "needs_asset" for item in requirements),
-        )
+        html = _export_document(request.app.state.data_dir, revision)
         return Response(
             html,
             media_type="text/html",
@@ -2396,6 +2400,159 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
                 "Content-Disposition": 'attachment; filename="possibility-' + revision_id + '.html"',
                 "Cache-Control": "no-store",
                 "Content-Security-Policy": PREVIEW_CSP,
+            },
+        )
+
+    @app.get("/api/revisions/{revision_id}/handoff-options")
+    async def handoff_options(revision_id: str, request: Request):
+        root = request.app.state.data_dir
+        revision = _get_revision(root, revision_id)
+        if not revision:
+            raise HTTPException(404, "Revision not found.")
+        lineage = _revision_lineage(root, revision)
+        marks = ",".join("?" for _ in lineage)
+        with connect(root) as db:
+            rows = db.execute(
+                "SELECT id,name,revision_id,created_at FROM skills WHERE revision_id IN (" + marks + ") "
+                "ORDER BY created_at DESC,id",
+                [item["id"] for item in lineage],
+            ).fetchall()
+        return {
+            "skills": [dict(row) for row in rows],
+            "has_reference": bool(revision["reference_path"]),
+            "versions": len(lineage),
+        }
+
+    @app.get("/api/revisions/{revision_id}/handoff")
+    async def handoff_revision(
+        revision_id: str,
+        request: Request,
+        history: bool = True,
+        versions: bool = False,
+        reference: bool = False,
+        skill_id: str | None = None,
+    ):
+        root = request.app.state.data_dir
+        revision = _get_revision(root, revision_id)
+        project = _get_project(root, revision["project_id"]) if revision else None
+        if not revision or not project:
+            raise HTTPException(404, "Revision not found.")
+        lineage = _revision_lineage(root, revision)
+        skill = None
+        if skill_id is not None:
+            skill = _get_skill(root, skill_id)
+            if skill["revision_id"] not in {item["id"] for item in lineage}:
+                raise HTTPException(404, "Skill not found.")
+        config = provider_settings(root)
+        markers = _skill_secret_markers(root, config)
+        direction = json_load(_alternative_direction(root, revision["alternative_id"])) or {}
+        title = str(direction.get("title") or "").strip() or project["title"]
+        if skill_tools.has_secret(title, markers):
+            title = handoff_tools.REMOVED
+        slug = skill_tools.slugify(title) or "studio-project"
+        try:
+            plain = {"index.html": _export_document(root, revision)}
+            blobs: dict[str, bytes] = {}
+            assets = json_load(revision["assets_json"]) or []
+            for item in assets:
+                file_path = root / item["path"]
+                if not file_path.resolve().is_relative_to(root.resolve()):
+                    raise ValueError("The saved asset path is invalid.")
+                blobs["assets/" + handoff_tools.safe_asset_name(item)] = file_path.read_bytes()
+            if versions:
+                for number, item in enumerate(lineage, 1):
+                    plain["versions/v" + str(number).zfill(2) + ".html"] = _export_document(root, item)
+            reference_name = None
+            if reference and _reference_data(root, revision):
+                reference_name = "reference/reference" + IMAGE_TYPES[revision["reference_type"]][0]
+                blobs[reference_name] = (root / revision["reference_path"]).read_bytes()
+            skill_files: dict[str, bytes] = {}
+            if skill:
+                skill_files = skill_tools.bundle_files(
+                    root, skill["skill_md"], json_load(skill["files_json"]) or {}
+                )
+        except (OSError, ValueError):
+            raise HTTPException(409, "A saved file is missing or invalid.")
+        for path, data in skill_files.items():
+            blobs["skills/" + skill["name"] + "/" + path] = data
+        blobs["scripts/check_page.py"] = (
+            Path(__file__).parent / "skill_files" / "check_page.py"
+        ).read_bytes()
+        if assets:
+            plain["assets/manifest.json"] = handoff_tools.manifest_json(assets)
+        entries = [
+            ("index.html", "The runnable page. Open it in a browser."),
+            ("AGENTS.md", "This file."),
+        ]
+        if assets:
+            entries.append(("assets/", "Uploaded files the page uses, with manifest.json."))
+        if history:
+            entries += [("docs/brief.md", "The brief and the chosen direction."), ("docs/history.md", "Every version with its checks.")]
+        if versions:
+            entries.append(("versions/", "The page at each version, oldest first."))
+        if reference_name:
+            entries.append(("reference/", "The reference image."))
+        if skill:
+            entries.append(("skills/" + skill["name"] + "/", "A skill for making new pieces in this style."))
+        entries += [("scripts/check_page.py", "Checks the page in Chromium."), ("project.json", "Project metadata.")]
+        version_rows = [
+            {
+                "number": number,
+                "created_at": item["created_at"],
+                "instruction": item["instruction"] or "",
+                "model": item["model"],
+                "requirements": json_load(item["requirements_json"]) or [],
+                "assumptions": json_load(item["assumptions_json"]) or [],
+                "checks": json_load(item["checks_json"]) or {},
+            }
+            for number, item in enumerate(lineage, 1)
+        ]
+        final = version_rows[-1]
+        docs = {
+            "AGENTS.md": handoff_tools.render_agents_md(
+                project={**project, "title": title},
+                direction=direction,
+                revision=final,
+                versions=version_rows,
+                analysis=skill_tools.analyze_source(revision["source_html"]),
+                files=[path + ": " + purpose for path, purpose in entries],
+                history=history,
+                skill_name=skill["name"] if skill else None,
+                suggestions=json_load(revision["suggestions_json"]) or [],
+            )
+        }
+        if history:
+            docs["docs/brief.md"] = handoff_tools.render_brief_md(project, direction)
+            docs["docs/history.md"] = handoff_tools.render_history_md(version_rows)
+        plain["project.json"] = json.dumps(
+            {
+                "title": title,
+                "slug": slug,
+                "revision_id": revision["id"],
+                "version": len(lineage),
+                "created_at": revision["created_at"],
+                "model": revision["model"],
+                "direction_id": direction.get("id"),
+                "exported_by": "possibility-studio",
+                "includes": {
+                    "history": history,
+                    "versions": versions,
+                    "reference": reference_name is not None,
+                    "skill": skill is not None,
+                },
+            },
+            indent=2,
+        ) + "\n"
+        try:
+            archive = handoff_tools.build_handoff(slug, docs, plain, blobs, markers, config.api_key)
+        except ValueError:
+            raise HTTPException(500, handoff_tools.SECRET_MESSAGE)
+        return Response(
+            archive,
+            media_type="application/zip",
+            headers={
+                "Content-Disposition": 'attachment; filename="' + slug + '-project.zip"',
+                "Cache-Control": "no-store",
             },
         )
 
