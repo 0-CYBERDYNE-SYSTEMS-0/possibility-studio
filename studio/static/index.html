@@ -8,6 +8,7 @@
   <script src="/static/theme.js"></script>
   <link rel="stylesheet" href="/static/studio.css">
   <script src="/static/board.js" defer></script>
+  <script src="/static/picker.js" defer></script>
   <script src="/static/app.js" defer></script>
 </head>
 <body data-view="start">
@@ -151,6 +152,7 @@
                 <button class="source-tab" id="zoom-in" type="button" aria-label="Zoom in to the preview">+</button>
               </div>
               <button class="source-tab" id="inspect-toggle" type="button" aria-pressed="false">Point at a part</button>
+              <button class="source-tab focus-button" id="focus-button" type="button" aria-pressed="false" title="Focus on the preview (F)">Focus</button>
               <button class="source-tab fullscreen-button" id="fullscreen-button" type="button">Fullscreen</button>
               <button class="source-tab" id="open-details" type="button">Details</button>
               <button class="source-tab" id="export-skill" type="button">Export skill</button>
@@ -166,42 +168,90 @@
             <button type="button" class="review-chip" id="review-chip" hidden></button>
             <span class="canvas-status"><i></i> Saved version</span>
           </div>
-          <div class="preview-shell" id="preview-shell">
-            <div class="preview-empty" id="preview-empty">
-              <span class="canvas-cross" aria-hidden="true">＋</span>
-              <p class="overline">The canvas is ready</p>
-              <p>Choose a direction to build a runnable browser prototype.</p>
-            </div>
-            <div class="preview-panel" id="preview-panel" role="tabpanel" aria-labelledby="preview-tab" hidden>
-              <div class="preview-zoom" id="preview-zoom">
-                <iframe id="prototype-frame" title="Runnable prototype preview" sandbox="allow-scripts"></iframe>
+          <div class="workspace" id="workspace">
+            <div class="stage" id="stage">
+              <div class="preview-shell" id="preview-shell">
+                <div class="preview-empty" id="preview-empty">
+                  <span class="canvas-cross" aria-hidden="true">＋</span>
+                  <p class="overline">The canvas is ready</p>
+                  <p>Choose a direction to build a runnable browser prototype.</p>
+                </div>
+                <div class="preview-panel" id="preview-panel" role="tabpanel" aria-labelledby="preview-tab" hidden>
+                  <div class="preview-zoom" id="preview-zoom">
+                    <iframe id="prototype-frame" title="Runnable prototype preview" sandbox="allow-scripts"></iframe>
+                  </div>
+                </div>
+                <div class="board-panel" id="board-panel" role="tabpanel" aria-label="Build board" hidden></div>
+                <div class="source-panel" id="source-panel" role="tabpanel" aria-labelledby="source-tab" hidden>
+                  <pre><code id="source-code"></code></pre>
+                </div>
               </div>
+              <p class="sandbox-note" id="sandbox-note" hidden>Interactive browser prototype. External services are not connected.</p>
+              <div class="preview-error" id="preview-error" role="status" hidden></div>
             </div>
-            <div class="board-panel" id="board-panel" role="tabpanel" aria-label="Build board" hidden></div>
-            <div class="source-panel" id="source-panel" role="tabpanel" aria-labelledby="source-tab" hidden>
-              <pre><code id="source-code"></code></pre>
-            </div>
+            <aside class="tool-panel" id="tool-panel" aria-label="Tools">
+              <div class="panel-handle" id="panel-handle" role="separator" aria-label="Resize the tool panel" aria-orientation="vertical"></div>
+              <div class="panel-head">
+                <div class="panel-tabs" role="tablist" aria-label="Tools">
+                  <button type="button" class="panel-tab active" id="panel-tab-edit" role="tab" aria-selected="true" aria-controls="panel-edit" data-tab="edit" title="Edit"><b aria-hidden="true">E</b><span>Edit</span></button>
+                  <button type="button" class="panel-tab" id="panel-tab-report" role="tab" aria-selected="false" aria-controls="panel-report" data-tab="report" title="Report"><b aria-hidden="true">R</b><span>Report</span></button>
+                  <button type="button" class="panel-tab" id="panel-tab-colors" role="tab" aria-selected="false" aria-controls="panel-colors" data-tab="colors" title="Colors"><b aria-hidden="true">C</b><span>Colors</span></button>
+                </div>
+                <button type="button" class="panel-fold" id="panel-fold" aria-expanded="true" aria-label="Fold the tool panel" title="Fold the tool panel"></button>
+              </div>
+              <div class="panel-body">
+                <div class="panel-page" id="panel-edit" role="tabpanel" aria-labelledby="panel-tab-edit">
+                  <section class="refine-section" id="refine-section" data-component="refine" aria-labelledby="refine-title" hidden>
+                    <h2 class="sr-only" id="refine-title">What would you change?</h2>
+                    <div class="next-steps" id="next-steps" data-component="next-steps" aria-live="polite" hidden>
+                      <p class="next-steps-status" id="next-steps-status" hidden></p>
+                      <ul class="next-steps-list" id="next-steps-list"></ul>
+                      <button type="button" class="button-text" id="next-steps-retry" hidden>Suggest next steps</button>
+                    </div>
+                    <ul class="target-list" id="target-list" aria-label="Parts you picked" hidden></ul>
+                    <form class="refine-form" id="refine-form">
+                      <label class="sr-only" for="refine-instruction">Describe a change to this saved prototype</label>
+                      <textarea id="refine-instruction" class="grow" required maxlength="2000" rows="2" placeholder="Change anything. For example: make the hero bigger, but keep the quiet layout."></textarea>
+                      <button class="button-primary" type="submit">Apply changes <span aria-hidden="true">↗</span></button>
+                    </form>
+                    <button class="button-text enhance-trigger" type="button" id="enhance-edit">✦ Enhance this edit</button>
+                    <label class="refine-eye" id="refine-eye"><input type="checkbox" id="refine-screenshot" checked><span>Show the model this screen</span><small id="refine-eye-note">A screenshot of the current version, plus close-ups of parts you picked, goes with the edit.</small></label>
+                  </section>
+                </div>
+                <div class="panel-page theme-page" id="panel-colors" role="tabpanel" aria-labelledby="panel-tab-colors" hidden></div>
+                <div class="panel-page" id="panel-report" role="tabpanel" aria-labelledby="panel-tab-report" hidden>
+                  <section class="revision-report" id="revision-report" hidden>
+                    <div class="report-heading">
+                      <span class="overline">Revision evidence</span>
+                      <span class="report-summary" id="report-summary">What was reported and observed</span>
+                    </div>
+                    <p class="report-note">Implementation claims are not proof of complete correctness. Browser observations below show the checks actually run.</p>
+                    <div class="report-grid">
+                      <div class="report-group">
+                        <h3>Implementation report</h3>
+                        <ul id="requirement-report"></ul>
+                        <h3>Assumptions</h3>
+                        <ul id="assumption-report"></ul>
+                      </div>
+                      <div class="report-group browser-report">
+                        <h3>Browser observations</h3>
+                        <p class="report-check-status" id="browser-check-status"></p>
+                        <ul id="browser-check-report"></ul>
+                      </div>
+                    </div>
+                  </section>
+                </div>
+              </div>
+            </aside>
           </div>
-          <p class="sandbox-note" id="sandbox-note" hidden>Interactive browser prototype. External services are not connected.</p>
-          <div class="preview-error" id="preview-error" role="status" hidden></div>
+          <form class="focus-bar" id="focus-bar" hidden>
+            <label class="sr-only" for="focus-instruction">Describe a change to this saved prototype</label>
+            <input id="focus-instruction" maxlength="2000" required autocomplete="off" placeholder="Change anything">
+            <button class="button-primary" type="submit">Apply <span aria-hidden="true">↗</span></button>
+            <button class="button-secondary" id="focus-exit" type="button">Exit</button>
+          </form>
         </section>
 
-        <section class="refine-section" id="refine-section" data-component="refine" aria-labelledby="refine-title" hidden>
-          <h2 class="sr-only" id="refine-title">What would you change?</h2>
-          <div class="next-steps" id="next-steps" data-component="next-steps" aria-live="polite" hidden>
-            <p class="next-steps-status" id="next-steps-status" hidden></p>
-            <ul class="next-steps-list" id="next-steps-list"></ul>
-            <button type="button" class="button-text" id="next-steps-retry" hidden>Suggest next steps</button>
-          </div>
-          <ul class="target-list" id="target-list" aria-label="Parts you picked" hidden></ul>
-          <form class="refine-form" id="refine-form">
-            <label class="sr-only" for="refine-instruction">Describe a change to this saved prototype</label>
-            <textarea id="refine-instruction" class="grow" required maxlength="2000" rows="2" placeholder="Change anything. For example: make the hero bigger, but keep the quiet layout."></textarea>
-            <button class="button-primary" type="submit">Apply changes <span aria-hidden="true">↗</span></button>
-          </form>
-          <button class="button-text enhance-trigger" type="button" id="enhance-edit">✦ Enhance this edit</button>
-          <label class="refine-eye" id="refine-eye"><input type="checkbox" id="refine-screenshot" checked><span>Show the model this screen</span><small id="refine-eye-note">A screenshot of the current version, plus close-ups of parts you picked, goes with the edit.</small></label>
-        </section>
         <footer class="workbench-footer"><span>Possibility / Studio</span><span id="workspace-footer-status">Your work is stored on this machine.</span></footer>
       </section>
     </main>
@@ -404,26 +454,6 @@
         <p class="asset-help">PNG, JPEG, WebP, MP4, WebM, and self-contained GLB · 20 MB per file, 50 MB per study. Files are immutable after upload.</p>
         <ul class="asset-list" id="project-assets-list" aria-live="polite"></ul>
         <p class="asset-upload-status" id="asset-upload-status" role="status" aria-live="polite" hidden></p>
-      </section>
-      <section class="revision-report" id="revision-report" hidden>
-        <div class="report-heading">
-          <span class="overline">Revision evidence</span>
-          <span class="report-summary" id="report-summary">What was reported and observed</span>
-        </div>
-        <p class="report-note">Implementation claims are not proof of complete correctness. Browser observations below show the checks actually run.</p>
-        <div class="report-grid">
-          <div class="report-group">
-            <h3>Implementation report</h3>
-            <ul id="requirement-report"></ul>
-            <h3>Assumptions</h3>
-            <ul id="assumption-report"></ul>
-          </div>
-          <div class="report-group browser-report">
-            <h3>Browser observations</h3>
-            <p class="report-check-status" id="browser-check-status"></p>
-            <ul id="browser-check-report"></ul>
-          </div>
-        </div>
       </section>
     </div>
   </dialog>

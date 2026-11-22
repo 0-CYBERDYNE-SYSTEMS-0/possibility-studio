@@ -171,6 +171,7 @@ class SelectionInput(BaseModel):
     direction_operation_id: str = Field(min_length=1, max_length=100)
     direction_id: str = Field(min_length=1, max_length=100)
     additional_instruction: str = Field(default="", max_length=MAX_INSTRUCTION_LENGTH)
+    palette: list[dict[str, str]] | None = Field(default=None, max_length=6)
 
 
 class RefinementTarget(BaseModel):
@@ -740,8 +741,27 @@ def _launch_suggestions(app: FastAPI, revision_id: str) -> None:
     task.add_done_callback(app.state.tasks.discard)
 
 
-def _after_publish(app: FastAPI, revision_id: str) -> None:
+def _copy_suggestions(root: Path, source_id: str, revision_id: str) -> None:
+    source = _get_revision(root, source_id)
+    ready = bool(source and source["suggestions_status"] == "ready")
+    with connect(root, immediate=True) as db:
+        db.execute(
+            "UPDATE revisions SET suggestions_status = ?, suggestions_json = ?, suggestions_error = ? WHERE id = ?",
+            (
+                "ready" if ready else "failed",
+                source["suggestions_json"] if ready else None,
+                None if ready else "Suggestions were not available for the source version.",
+                revision_id,
+            ),
+        )
+
+
+def _after_publish(app: FastAPI, revision_id: str, *, copy_suggestions_from: str | None = None) -> None:
     from .review import launch_after_publish
+
+    if copy_suggestions_from:
+        _copy_suggestions(app.state.data_dir, copy_suggestions_from, revision_id)
+        return
 
     _launch_suggestions(app, revision_id)
     launch_after_publish(app, revision_id)
@@ -1611,6 +1631,9 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
     from .review import register_routes
 
     register_routes(app)
+    from .theme import register_routes as register_theme_routes
+
+    register_theme_routes(app)
 
     @app.exception_handler(RequestValidationError)
     async def safe_validation_error(request: Request, exc: RequestValidationError):
@@ -2060,6 +2083,12 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
             "_reference": _reference_snapshot(project_record or {}),
             "_assets": asset_snapshot(root, project_id),
         }
+        palette = None
+        if body.palette is not None:
+            palette = _clean_palette(body.palette)
+            if not palette:
+                raise HTTPException(422, "The edited palette needs 4 to 6 named hex colors.")
+            request_data["palette"] = palette
         fingerprint = _fingerprint(project_id, "prototype", request_data)
         op_id = str(uuid.uuid4())
         alt_id = str(uuid.uuid4())
@@ -2099,7 +2128,7 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
             db.execute(
                 "INSERT INTO alternatives(id,project_id,direction_json,status,created_at) "
                 "VALUES(?,?,?,'generating',?)",
-                (alt_id, project_id, json_dump(direction), _now_stamp()),
+                (alt_id, project_id, json_dump({**direction, "palette": palette} if palette else direction), _now_stamp()),
             )
             operation_id, duplicate = _create_operation(
                 db,

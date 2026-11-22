@@ -237,6 +237,11 @@
       if (operation.status === "running") detail = operation.stage === "saving" ? "Packing the bundle." : "Distilling this version and its edits into steps and checks.";
       else if (operation.status === "succeeded") detail = "Saved with this version.";
     }
+    if (operation.kind === "theme") {
+      title = { queued: "Queued · colors", running: "Saving new colors", succeeded: "Colors saved", interrupted: "Colors interrupted" }[operation.status] || "Colors failed";
+      if (operation.status === "running") detail = operation.stage === "saving" ? "Writing the new version." : "Checking the recolored page in the browser.";
+      else if (operation.status === "succeeded") detail = "Saved as a new version.";
+    }
     setActivity({
       key: "operation:" + projectId + ":" + operation.id,
       status: operation.status === "succeeded" ? "ready" : operation.status,
@@ -356,7 +361,7 @@
 
   function updateBuildView(operation) {
     if (operation.kind === "directions") updateDirectionStream(operation);
-    if (operation.kind === "directions" || operation.kind === "skill" || operation.status !== "running") {
+    if (["directions", "skill", "theme"].includes(operation.kind) || operation.status !== "running") {
       if (state.build && state.build.board && state.build.id === operation.id && operation.status !== "queued") {
         state.board.stop(operation.status === "succeeded" ? "done" : "failed");
       }
@@ -598,13 +603,16 @@
     if (Array.isArray(direction.palette) && direction.palette.length) {
       const strip = document.createElement("span");
       strip.className = "card-palette";
-      strip.setAttribute("role", "img");
-      strip.setAttribute("aria-label", "Palette: " + direction.palette.map((item) => item.name).join(", "));
-      for (const color of direction.palette) {
-        const chip = document.createElement("i");
-        chip.style.backgroundColor = color.hex;
-        chip.title = color.name + " " + color.hex;
-        strip.append(chip);
+      if (operationId) paletteButtons(strip, direction, operationId);
+      else {
+        strip.setAttribute("role", "img");
+        strip.setAttribute("aria-label", "Palette: " + direction.palette.map((item) => item.name).join(", "));
+        for (const color of direction.palette) {
+          const chip = document.createElement("i");
+          chip.style.backgroundColor = color.hex;
+          chip.title = color.name + " " + color.hex;
+          strip.append(chip);
+        }
       }
       style.append(strip);
     }
@@ -947,6 +955,7 @@
     }
     const implemented = requirements.filter((item) => item.status === "implemented").length;
     $("#open-details").classList.toggle("has-issue", status === "failed");
+    $("#panel-tab-report").classList.toggle("has-issue", status === "failed");
     $("#report-summary").textContent = requirements.length
       ? implemented + " of " + requirements.length + " requirements reported · browser checks " + (checks ? statusLabel : "unavailable")
       : "Browser checks " + (checks ? statusLabel : "unavailable");
@@ -958,6 +967,7 @@
       : state.boardActive && !state.showDirections ? "build"
         : state.revision && !state.showDirections ? "shape" : "pick";
     $("#back-to-canvas").hidden = !state.revision && !state.boardActive;
+    if (document.body.dataset.view !== "shape") setFocus(false);
   }
 
   function showProject() {
@@ -1102,6 +1112,7 @@
       if (!isCurrent()) return;
       state.revision = revision;
       state.activeRevisionId = revision.id;
+      if (state.colors) state.colors.invalidate();
       state.activeAlternativeId = revision.alternative_id;
       state.showDirections = false;
       state.boardActive = false;
@@ -1338,15 +1349,53 @@
     });
   }
 
+  function paletteButtons(strip, direction, operationId) {
+    const key = operationId + ":" + direction.id;
+    const colors = (state.cardPalettes[key] || direction.palette).map((item) => ({ name: item.name, hex: item.hex }));
+    strip.setAttribute("role", "group");
+    strip.setAttribute("aria-label", "Palette. Click a color to change it before you build.");
+    strip.classList.toggle("is-edited", Boolean(state.cardPalettes[key]));
+    colors.forEach((color, index) => {
+      const chip = document.createElement("button");
+      chip.type = "button";
+      const label = () => {
+        chip.style.backgroundColor = color.hex;
+        chip.title = color.name + " " + color.hex + " · click to change";
+        chip.setAttribute("aria-label", "Change " + color.name + ", now " + color.hex);
+      };
+      label();
+      chip.addEventListener("click", (event) => {
+        event.stopPropagation();
+        StudioPicker.open({
+          anchor: chip,
+          value: color.hex,
+          label: color.name,
+          swatches: colors.filter((_, other) => other !== index).map((item) => ({ label: item.name, value: item.hex })),
+          onInput: (value) => { chip.style.backgroundColor = value; },
+          onCommit: (value) => {
+            color.hex = value.slice(0, 7);
+            state.cardPalettes[key] = colors.map((item) => ({ name: item.name, hex: item.hex }));
+            strip.classList.add("is-edited");
+            label();
+          },
+          onCancel: label,
+        });
+      });
+      strip.append(chip);
+    });
+  }
+
   async function chooseDirection(operationId, directionId) {
     if (!operationId || !state.projectId) return;
-    const slot = state.projectId + ":select:" + operationId + ":" + directionId;
+    const palette = state.cardPalettes[operationId + ":" + directionId] || null;
+    const slot = state.projectId + ":select:" + operationId + ":" + directionId + (palette ? ":" + hashText(JSON.stringify(palette)) : "");
     await startRequest({
       path: "/api/projects/" + encodeURIComponent(state.projectId) + "/alternatives",
       body: {
         direction_operation_id: operationId,
         direction_id: directionId,
         additional_instruction: "",
+        ...(palette ? { palette } : {}),
       },
       slot,
       kind: "prototype",
@@ -1394,7 +1443,7 @@
         }, epoch);
       }
       setBusy(true, epoch);
-      setBanner("Working on your " + (kind === "directions" ? "directions" : kind === "skill" ? "skill" : "prototype") + "…", false, true, epoch);
+      setBanner("Working on your " + (kind === "directions" ? "directions" : kind === "skill" ? "skill" : kind === "theme" ? "colors" : "prototype") + "…", false, true, epoch);
       let latestOperation = null;
       for (;;) {
         try {
@@ -1405,7 +1454,7 @@
           latestOperation = operation;
           setOperationActivity(operation, projectId, epoch);
           if (["queued", "running"].includes(operation.status)) {
-            setBanner(operation.status === "queued" ? "Waiting for the studio to begin…" : "Working on your " + (kind === "directions" ? "directions" : kind === "skill" ? "skill" : "prototype") + "…", false, true, epoch);
+            setBanner(operation.status === "queued" ? "Waiting for the studio to begin…" : "Working on your " + (kind === "directions" ? "directions" : kind === "skill" ? "skill" : kind === "theme" ? "colors" : "prototype") + "…", false, true, epoch);
             await delay(900);
             if (!isCurrent()) return null;
             continue;
@@ -2492,12 +2541,222 @@ const VERDICTS = { ship: "Ready to ship", improve: "Worth improving", broken: "B
     });
   }
 
-  function setupDock() {
-    const dock = $("#refine-section");
-    const measure = () => document.body.style.setProperty("--dock-h", (dock.hidden ? 0 : dock.offsetHeight) + "px");
-    if (window.ResizeObserver) new ResizeObserver(measure).observe(dock);
-    new MutationObserver(measure).observe(dock, { attributes: true, attributeFilter: ["hidden"] });
-    measure();
+  const narrowQuery = window.matchMedia("(max-width: 820px)");
+  const SNAPS = ["peek", "half", "full"];
+  const PANEL_MIN = 300;
+
+  function readPref(key) {
+    try { return localStorage.getItem(key); } catch { return null; }
+  }
+
+  function savePref(key, value) {
+    try { localStorage.setItem(key, value); } catch { /* the choice lasts for this visit */ }
+  }
+
+  function setFocus(on) {
+    const body = document.body;
+    if (on && body.dataset.view !== "shape") return;
+    body.classList.toggle("focus-mode", on);
+    $("#focus-bar").hidden = !on;
+    $("#focus-button").setAttribute("aria-pressed", String(on));
+    $("#focus-button").textContent = on ? "Exit focus" : "Focus";
+    if (on && !narrowQuery.matches) $("#focus-instruction").focus();
+  }
+
+  function setupColors() {
+    const page = $("#panel-colors");
+    let loadedFor = null;
+    let theme = null;
+    state.cardPalettes = {};
+    const message = (text) => {
+      const note = document.createElement("p");
+      note.className = "theme-empty";
+      note.textContent = text;
+      page.replaceChildren(note);
+    };
+    const preview = (data) => {
+      const frame = $("#prototype-frame");
+      if (frame && frame.contentWindow) frame.contentWindow.postMessage(Object.assign({ type: "possibility-studio-theme" }, data), "*");
+    };
+    async function load(force) {
+      const revisionId = state.activeRevisionId;
+      if (!revisionId || (!force && loadedFor === revisionId)) return theme;
+      loadedFor = revisionId;
+      theme = null;
+      message("Reading this version's colors…");
+      try {
+        const data = await api("/api/revisions/" + encodeURIComponent(revisionId) + "/theme");
+        if (state.activeRevisionId !== revisionId) return null;
+        theme = StudioPicker.mountTheme(page, {
+          theme: data,
+          onPreview: preview,
+          onSave: (changes) => startRequest({
+            path: "/api/revisions/" + encodeURIComponent(revisionId) + "/theme",
+            body: { changes },
+            slot: state.projectId + ":theme:" + revisionId + ":" + hashText(JSON.stringify(changes)),
+            kind: "theme",
+          }),
+        });
+      } catch (error) {
+        loadedFor = null;
+        message(error.message || "The colors of this version could not be read.");
+      }
+      return theme;
+    }
+    $("#panel-tab-colors").addEventListener("click", () => load(false));
+    $("#board-panel").addEventListener("click", (event) => {
+      const swatch = event.target.closest(".board-swatch");
+      if (swatch && !state.busy && state.activeRevisionId) state.colors.openValue(swatch.dataset.value);
+    });
+    state.colors = {
+      invalidate() {
+        loadedFor = null;
+        theme = null;
+        if (!page.hidden) load(true);
+      },
+      async openValue(value) {
+        if (!state.activeRevisionId || state.busy) return;
+        if (state.boardActive && !$("#back-to-canvas").hidden) $("#back-to-canvas").click();
+        if ($("#preview-panel").hidden) $("#preview-tab").click();
+        state.panel.show("colors");
+        const panel = await load(false);
+        const key = panel && panel.findByValue(value);
+        if (key) panel.openKey(key);
+      },
+    };
+  }
+
+  function setupWorkspace() {
+    const body = document.body;
+    const panel = $("#tool-panel");
+    const handle = $("#panel-handle");
+    const fold = $("#panel-fold");
+    const focusInput = $("#focus-instruction");
+
+    const setWidth = (px, save) => {
+      const width = Math.max(PANEL_MIN, Math.min(Math.floor(innerWidth / 2), Math.round(px)));
+      body.style.setProperty("--panel-w", width + "px");
+      if (save) savePref("studio-panel-w", String(width));
+    };
+    const setFolded = (on) => {
+      body.classList.toggle("panel-folded", on);
+      fold.setAttribute("aria-expanded", String(!on));
+      const label = on ? "Unfold the tool panel" : "Fold the tool panel";
+      fold.setAttribute("aria-label", label);
+      fold.title = label;
+      savePref("studio-panel-folded", on ? "1" : "0");
+    };
+    const setSnap = (snap) => {
+      body.dataset.snap = snap;
+      savePref("studio-sheet-snap", snap);
+      if (snap === "peek") setTab("edit");
+    };
+    const setTab = (name) => {
+      for (const tab of document.querySelectorAll(".panel-tab")) {
+        const on = tab.dataset.tab === name;
+        tab.setAttribute("aria-selected", String(on));
+        $("#panel-" + tab.dataset.tab).hidden = !on;
+      }
+    };
+    const snapHeights = () => [96, innerHeight * 0.5, innerHeight * 0.88];
+    const measureDock = () => {
+      let dock = 0;
+      if (body.classList.contains("focus-mode")) dock = $("#focus-bar").offsetHeight + 16;
+      else if (narrowQuery.matches && body.dataset.view === "shape") dock = panel.offsetHeight;
+      body.style.setProperty("--dock-h", dock + "px");
+    };
+
+    setWidth(Number(readPref("studio-panel-w")) || 380, false);
+    setFolded(readPref("studio-panel-folded") === "1");
+    const savedSnap = readPref("studio-sheet-snap");
+    setSnap(SNAPS.includes(savedSnap) ? savedSnap : "peek");
+    state.panel = {
+      show(name) {
+        if (body.classList.contains("panel-folded")) setFolded(false);
+        setTab(name);
+        if (narrowQuery.matches && readPref("studio-sheet-snap") !== "full") setSnap("half");
+      },
+    };
+
+    for (const tab of document.querySelectorAll(".panel-tab")) {
+      tab.addEventListener("click", () => {
+        if (body.classList.contains("panel-folded")) setFolded(false);
+        setTab(tab.dataset.tab);
+      });
+    }
+    fold.addEventListener("click", () => setFolded(!body.classList.contains("panel-folded")));
+
+    let drag = null;
+    handle.addEventListener("pointerdown", (event) => {
+      if (event.button) return;
+      event.preventDefault();
+      handle.setPointerCapture(event.pointerId);
+      panel.classList.add("is-dragging");
+      drag = { x: event.clientX, y: event.clientY, width: panel.offsetWidth, height: panel.offsetHeight, moved: false };
+    });
+    handle.addEventListener("pointermove", (event) => {
+      if (!drag) return;
+      if (narrowQuery.matches) {
+        const dy = event.clientY - drag.y;
+        if (Math.abs(dy) > 4) drag.moved = true;
+        const heights = snapHeights();
+        panel.style.height = Math.max(heights[0], Math.min(heights[2], drag.height - dy)) + "px";
+      } else {
+        setWidth(drag.width - (event.clientX - drag.x), false);
+      }
+    });
+    const release = () => {
+      if (!drag) return;
+      const state = drag;
+      drag = null;
+      panel.classList.remove("is-dragging");
+      if (!narrowQuery.matches) {
+        savePref("studio-panel-w", String(panel.offsetWidth));
+        return;
+      }
+      const current = SNAPS.indexOf(body.dataset.snap);
+      let next = (current + 1) % SNAPS.length;
+      if (state.moved) {
+        const heights = snapHeights();
+        const height = panel.offsetHeight;
+        next = heights.reduce((best, value, index) => (Math.abs(value - height) < Math.abs(heights[best] - height) ? index : best), 0);
+      }
+      panel.style.height = "";
+      setSnap(SNAPS[next]);
+    };
+    handle.addEventListener("pointerup", release);
+    handle.addEventListener("pointercancel", release);
+
+    $("#focus-button").addEventListener("click", () => setFocus(!body.classList.contains("focus-mode")));
+    $("#focus-exit").addEventListener("click", () => setFocus(false));
+    $("#refine-instruction").addEventListener("input", () => { focusInput.value = $("#refine-instruction").value; });
+    $("#focus-bar").addEventListener("submit", (event) => {
+      event.preventDefault();
+      setField($("#refine-instruction"), focusInput.value);
+      $("#refine-form").requestSubmit();
+    });
+    document.addEventListener("keydown", (event) => {
+      if (document.querySelector("dialog[open]")) return;
+      if (event.key === "Escape" && body.classList.contains("focus-mode")) {
+        setFocus(false);
+      } else if (event.key.toLowerCase() === "f" && !event.ctrlKey && !event.metaKey && !event.altKey
+          && body.dataset.view === "shape" && !(event.target.closest && event.target.closest("input, textarea, select, [contenteditable]"))) {
+        event.preventDefault();
+        setFocus(!body.classList.contains("focus-mode"));
+      }
+    });
+
+    addEventListener("resize", () => {
+      setWidth(panel.offsetWidth || 380, false);
+      measureDock();
+    });
+    if (window.ResizeObserver) {
+      const observer = new ResizeObserver(measureDock);
+      observer.observe(panel);
+      observer.observe($("#focus-bar"));
+    }
+    new MutationObserver(measureDock).observe(body, { attributes: true, attributeFilter: ["class", "data-view", "data-snap"] });
+    measureDock();
   }
 
   const FIELD_DRAFT_PREFIX = "studio-draft:";
@@ -2582,7 +2841,8 @@ const VERDICTS = { ship: "Ready to ship", improve: "Worth improving", broken: "B
     window.addEventListener("resize", () => state.board.refit());
     setupTheme();
     setupMenus();
-    setupDock();
+    setupWorkspace();
+    setupColors();
     await loadSettings();
     try {
       await loadProjects();

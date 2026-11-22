@@ -73,8 +73,49 @@ PREVIEW_INSPECTOR = """
     document.documentElement.style.cursor = on ? "crosshair" : "";
     if (outline && !on) outline.style.display = "none";
   };
+  const themeSaved = new Map();
+  const isHex = (value) => typeof value === "string" && /^#[0-9a-f]{6}([0-9a-f]{2})?$/i.test(value);
+  const rgbOf = (hex) => {
+    const part = (index) => parseInt(hex.slice(index, index + 2), 16);
+    const alpha = hex.length === 9 ? Math.round(part(7) / 255 * 1000) / 1000 : 1;
+    return alpha < 1 ? "rgba(" + part(1) + ", " + part(3) + ", " + part(5) + ", " + alpha + ")" : "rgb(" + part(1) + ", " + part(3) + ", " + part(5) + ")";
+  };
+  const styles = () => {
+    const list = [];
+    const walk = (rules) => { for (const rule of rules) { if (rule.style) list.push(rule.style); if (rule.cssRules) walk(rule.cssRules); } };
+    for (const sheet of document.styleSheets) { try { walk(sheet.cssRules); } catch (error) { /* skip */ } }
+    document.querySelectorAll("body [style]").forEach((node) => list.push(node.style));
+    return list;
+  };
+  const applyTheme = (data) => {
+    const root = document.documentElement.style;
+    for (const [name, value] of Object.entries(data.vars || {})) {
+      if (/^--[A-Za-z0-9_-]{1,64}$/.test(name) && typeof value === "string" && CSS.supports("color", value)) root.setProperty(name, value);
+    }
+    const swaps = [];
+    for (const item of data.literals || []) {
+      if (!isHex(item.from) || !isHex(item.to)) continue;
+      swaps.push([new RegExp(item.from, "gi"), item.to], [new RegExp(rgbOf(item.from.toLowerCase()).replace(/[()]/g, "[$&]"), "g"), item.to]);
+    }
+    for (const style of styles()) {
+      const saved = themeSaved.get(style) || new Map();
+      for (let index = 0; index < style.length; index++) {
+        const prop = style[index];
+        if (prop.startsWith("--")) continue;
+        const raw = saved.has(prop) ? saved.get(prop) : style.getPropertyValue(prop);
+        let next = raw;
+        for (const [pattern, to] of swaps) next = next.replace(pattern, to);
+        if (next === raw && !saved.has(prop)) continue;
+        if (!saved.has(prop)) saved.set(prop, raw);
+        style.setProperty(prop, next, style.getPropertyPriority(prop));
+      }
+      if (saved.size) themeSaved.set(style, saved);
+    }
+  };
   addEventListener("message", (event) => {
-    if (event.source === parent && event.data && event.data.type === "possibility-studio-inspect") setOn(!!event.data.on);
+    if (event.source !== parent || !event.data) return;
+    if (event.data.type === "possibility-studio-inspect") setOn(!!event.data.on);
+    if (event.data.type === "possibility-studio-theme") applyTheme(event.data);
   });
   addEventListener("mousemove", (event) => { if (on && event.target.nodeType === 1) mark(event.target); }, true);
   addEventListener("click", (event) => {
