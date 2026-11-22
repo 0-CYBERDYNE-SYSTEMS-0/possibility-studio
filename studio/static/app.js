@@ -2462,8 +2462,24 @@ const VERDICTS = { ship: "Ready to ship", improve: "Worth improving", broken: "B
     paint();
   }
 
+  function placeMenu(menu) {
+    const panel = menu.querySelector(".menu-panel");
+    if (!panel || !menu.open) return;
+    const gap = 12;
+    panel.style.translate = "";
+    panel.style.maxHeight = "";
+    const box = panel.getBoundingClientRect();
+    let shift = 0;
+    if (box.right > innerWidth - gap) shift = innerWidth - gap - box.right;
+    if (box.left + shift < gap) shift = gap - box.left;
+    if (shift) panel.style.translate = Math.round(shift) + "px 0";
+    panel.style.maxHeight = Math.max(180, Math.floor(innerHeight - box.top - gap)) + "px";
+  }
+
   function setupMenus() {
     const menus = Array.from(document.querySelectorAll("details.menu"));
+    menus.forEach((menu) => menu.addEventListener("toggle", () => placeMenu(menu)));
+    addEventListener("resize", () => menus.forEach(placeMenu));
     document.addEventListener("click", (event) => {
       for (const menu of menus) {
         if (!menu.open) continue;
