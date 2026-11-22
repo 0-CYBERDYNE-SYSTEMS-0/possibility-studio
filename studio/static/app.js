@@ -360,7 +360,7 @@
     }
     if (!state.build || state.build.id !== operation.id) {
       resetBuildView();
-      state.build = { id: operation.id, acc: {}, current: null, since: 0, serial: 0, code: "", fetching: false, lastPreview: 0, board: operation.kind === "prototype", thinking: "", thinkSerial: 0, thinkFetching: false };
+      state.build = { id: operation.id, acc: {}, current: null, since: 0, serial: 0, code: "", fetching: false, lastPreview: 0, board: ["prototype", "refine"].includes(operation.kind), thinking: "", thinkSerial: 0, thinkFetching: false };
       if (state.build.board) startBoard(operation);
     }
     const build = state.build;
@@ -400,7 +400,12 @@
 
   function startBoard(operation) {
     const build = state.build;
-    state.board.start(boardMeta(operation.alternative_id));
+    const meta = boardMeta(operation.alternative_id);
+    if (operation.kind === "refine") {
+      meta.instruction = state.refineInstruction || $("#refine-instruction").value.trim();
+      meta.baseline = state.revision ? state.revision.source_html : "";
+    }
+    state.board.start(meta);
     state.boardActive = true;
     state.showDirections = false;
     syncView();
@@ -414,7 +419,7 @@
     api("/api/projects/" + encodeURIComponent(projectId)).then((project) => {
       if (state.build !== build || state.projectId !== projectId || build.code) return;
       state.project = Object.assign(project, { assets: state.project.assets });
-      state.board.start(boardMeta(operation.alternative_id));
+      state.board.start(Object.assign(boardMeta(operation.alternative_id), operation.kind === "refine" ? meta : {}));
     }).catch(() => {});
   }
 
@@ -1523,6 +1528,7 @@
     if (!state.activeRevisionId) return;
     const instruction = $("#refine-instruction").value.trim();
     if (!instruction) return;
+    state.refineInstruction = instruction;
     const projectId = state.projectId;
     const epoch = state.viewEpoch;
     const targets = state.targets.map((item) => ({ ...item }));
@@ -1815,6 +1821,25 @@
     $("#refine-instruction").focus();
   }
 
+  const ZOOM_STEPS = [0.25, 0.33, 0.5, 0.67, 0.75, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2];
+
+  function setupZoom() {
+    let index = ZOOM_STEPS.indexOf(Number(localStorage.getItem("studio-preview-zoom")));
+    if (index < 0) index = ZOOM_STEPS.indexOf(1);
+    const apply = () => {
+      const zoom = ZOOM_STEPS[index];
+      $("#preview-zoom").style.setProperty("--zoom", String(zoom));
+      $("#zoom-reset").textContent = Math.round(zoom * 100) + "%";
+      $("#zoom-out").disabled = index === 0;
+      $("#zoom-in").disabled = index === ZOOM_STEPS.length - 1;
+      localStorage.setItem("studio-preview-zoom", String(zoom));
+    };
+    $("#zoom-out").addEventListener("click", () => { index = Math.max(0, index - 1); apply(); });
+    $("#zoom-in").addEventListener("click", () => { index = Math.min(ZOOM_STEPS.length - 1, index + 1); apply(); });
+    $("#zoom-reset").addEventListener("click", () => { index = ZOOM_STEPS.indexOf(1); apply(); });
+    apply();
+  }
+
   function setupInspector() {
     const toggle = $("#inspect-toggle");
     let inspecting = false;
@@ -1950,6 +1975,7 @@
     bindEvents();
     setupFields();
     setupInspector();
+    setupZoom();
     setupBuildView();
     state.board = window.StudioBoard.create($("#board-panel"));
     window.addEventListener("resize", () => state.board.refit());

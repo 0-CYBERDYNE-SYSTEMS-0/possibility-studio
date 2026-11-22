@@ -226,6 +226,8 @@
       tokens: readTokens(styleText),
       components,
       pageHtml: bodyAt >= 0 ? pageDocument(doc, styleText) : "",
+      styleHash: hash(styleText),
+      scriptHash: hash(scriptText),
       behaviors: readBehaviors(scriptText + "\n" + styleText + "\n" + code.slice(bodyAt >= 0 ? bodyAt : code.length)),
       assets: readAssetIds(code),
     };
@@ -245,6 +247,9 @@
     let pending = null;
     let announced = "";
     let progress = null;
+    let baseline = false;
+    let baseHashes = null;
+    const stats = { shown: { tokens: 0, rate: 0, words: 0 }, frame: 0 };
     let thinkingText = "";
     let thinkingTimer = null;
     const page = { html: "", at: 0, follow: true };
@@ -272,9 +277,10 @@
       mount.replaceChildren();
       const root = node("div", "board" + (mode === "saved" ? " is-saved" : ""));
       const head = node("header", "board-head");
-      const overline = node("p", "board-overline", mode === "saved" ? "How it was built" : "Building");
+      const overline = node("p", "board-overline", mode === "saved" ? "How it was built" : meta.instruction !== undefined ? "Refining" : "Building");
       const title = node("h3", "board-title", (meta.direction && meta.direction.title) || meta.title || "Prototype");
-      const thesis = node("p", "board-thesis", (meta.direction && meta.direction.thesis) || "");
+      const thesis = node("p", "board-thesis" + (meta.instruction ? " is-instruction" : ""),
+        meta.instruction ? "“" + meta.instruction + "”" : (meta.direction && meta.direction.thesis) || "");
       thesis.hidden = !thesis.textContent;
       const phases = node("ol", "board-phases");
       phases.setAttribute("aria-label", "Build phases");
@@ -282,10 +288,12 @@
       const now = node("p", "board-now");
       const live = node("p", "sr-only");
       live.setAttribute("aria-live", "polite");
+      const statLine = node("p", "board-stats");
+      statLine.hidden = mode === "saved";
       const ticker = node("pre", "board-ticker");
       ticker.setAttribute("aria-hidden", "true");
       ticker.hidden = true;
-      head.append(overline, title, thesis, phases, now, ticker, live);
+      head.append(overline, title, thesis, phases, now, statLine, ticker, live);
 
       const identity = node("div", "board-identity");
       const palette = group("Palette", "board-palette");
@@ -307,6 +315,9 @@
       const main = group("Components", "board-components");
       const count = node("span", "board-count");
       main.firstChild.append(count);
+      const diff = node("p", "board-diff");
+      diff.hidden = true;
+      main.append(diff);
       const grid = node("div", "board-grid");
       const empty = node("p", "board-empty", "Components appear here as the page is laid out.");
       main.append(empty, grid);
@@ -340,7 +351,7 @@
       stage.append(thinking, pageGroup, main);
       root.append(head, identity, stage, behave, mood);
       mount.append(root);
-      view = { root, phases, now, ticker, live, palette, type, shape, grid, empty, count, chips, behaveEmpty, assets, thinking, thinkText, pageGroup, pageView };
+      view = { root, diff: root.querySelector(".board-diff"), phases, now, statLine, ticker, live, palette, type, shape, grid, empty, count, chips, behaveEmpty, assets, thinking, thinkText, pageGroup, pageView };
       page.html = "";
       page.at = 0;
       page.follow = true;
@@ -352,15 +363,16 @@
       const row = node("div", "board-swatch-row");
       row.append(node("span", "board-row-label", label));
       const list = node("ul", "board-swatches");
-      for (const color of colors) {
+      colors.forEach((color, index) => {
         const item = node("li", "board-swatch");
+        item.style.animationDelay = index * 55 + "ms";
         const chip = node("span", "board-chip");
         chip.style.backgroundColor = color.value;
         item.title = color.name + " " + color.value;
         item.dataset.value = color.value.toLowerCase();
         item.append(chip, node("b", "", color.name), node("code", "", color.value));
         list.append(item);
-      }
+      });
       row.append(list);
       return row;
     }
@@ -440,8 +452,8 @@
 
     function badge(component) {
       if (!firstPass) return "";
-      if (!firstPass.has(component.name)) return "New in repair";
-      return firstPass.get(component.name) === component.bodyHash ? "" : "Changed in repair";
+      if (!firstPass.has(component.name)) return baseline ? "New" : "New in repair";
+      return firstPass.get(component.name) === component.bodyHash ? "" : baseline ? "Changed" : "Changed in repair";
     }
 
     function drawComponents(components) {
@@ -480,6 +492,7 @@
           label.append(name, status);
           const parts = node("p", "board-tile-parts");
           card.append(frameWrap, label, parts);
+          card.style.animationDelay = (tiles.size % 6) * 70 + "ms";
           tile = { card, frameWrap, frame, status, parts, html: "", vp: "", renderedAt: 0 };
           tiles.set(component.key, tile);
           resizer.observe(frameWrap);
@@ -491,6 +504,7 @@
         tile.status.textContent = drawing ? "drawing…"
           : note || (component.canvas ? "canvas · draws at runtime" : "");
         tile.card.classList.toggle("is-repaired", Boolean(note));
+        tile.card.classList.toggle("is-same", baseline && component.done && !note);
         tile.parts.textContent = component.parts.length ? component.parts.slice(0, 6).join(" · ") + (component.parts.length > 6 ? " …" : "") : "";
         tile.parts.hidden = !component.parts.length;
         const stale = tile.html !== component.html || tile.vp !== vp.key;
@@ -538,7 +552,7 @@
       view.phases.replaceChildren(...PHASES
         .filter(([key]) => key !== "repairing" || seenRepair)
         .map(([key, label]) => {
-          const item = node("li", "", label);
+          const item = node("li", "", key === "plan" && meta.instruction !== undefined ? "Instruction" : label);
           const index = order.indexOf(key);
           item.className = key === reached ? (phase === "failed" ? "is-failed" : "is-current")
             : at > index || phase === "done" ? "is-done" : "";
@@ -578,11 +592,23 @@
       drawPhases(lastResult.phase);
       drawPage(false);
       drawTicker();
+      drawDiff();
       const compact = lastResult.phase !== "plan";
       if (compact !== view.thinking.classList.contains("is-compact")) {
         view.thinking.classList.toggle("is-compact", compact);
         view.thinkText.scrollTop = view.thinkText.scrollHeight;
       }
+    }
+
+    function drawDiff() {
+      if (!baseline || !lastResult || !baseHashes) return;
+      const changed = lastResult.components.filter((item) => item.done && badge(item)).length;
+      const items = [];
+      if (changed) items.push(changed + (changed === 1 ? " part" : " parts"));
+      if (lastResult.styleHash !== baseHashes.style && lastResult.phase !== "styles") items.push("styles");
+      if (lastResult.scriptHash !== baseHashes.script && lastResult.phase === "behavior") items.push("script");
+      view.diff.hidden = !items.length;
+      view.diff.textContent = "This edit changed: " + items.join(" · ");
     }
 
     function writing() {
@@ -601,6 +627,7 @@
     function drawPage(force) {
       const html = lastResult ? lastResult.pageHtml : "";
       view.pageGroup.hidden = mode !== "live" || !html;
+      view.pageGroup.classList.toggle("is-live", writing());
       if (view.pageGroup.hidden || html === page.html) return;
       const now = Date.now();
       if (!force && page.html && now - page.at < PAGE_MS) return;
@@ -630,23 +657,61 @@
       view.pageView.append(frame);
     }
 
+    function thinkingNodes(text) {
+      return text.split(/(#[0-9a-fA-F]{6}\b)/).map((part, index) => {
+        if (index % 2 === 0) return document.createTextNode(part);
+        const chip = node("span", "board-think-swatch", part);
+        chip.style.setProperty("--swatch", part);
+        return chip;
+      });
+    }
+
     function drawThinking() {
       thinkingTimer = null;
       if (!view || mode !== "live") return;
       view.thinking.hidden = !thinkingText;
       if (!thinkingText) return;
-      let tail = thinkingText.length > THINK_CHARS ? thinkingText.slice(-THINK_CHARS) : thinkingText;
-      if (tail.length < thinkingText.length) tail = "…" + tail.slice(tail.indexOf(" ") + 1);
       const box = view.thinkText;
       const pinned = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
-      const parts = tail.split(/(#[0-9a-fA-F]{6}\b)/);
-      box.replaceChildren(...parts.map((part, index) => {
-        if (index % 2 === 0) return document.createTextNode(part);
-        const chip = node("span", "board-think-swatch", part);
-        chip.style.setProperty("--swatch", part);
-        return chip;
-      }));
+      const shown = Number(box.dataset.shown || 0);
+      if (shown && thinkingText.length > shown && shown >= thinkingText.length - THINK_CHARS) {
+        const fresh = node("span", "board-think-new");
+        fresh.append(...thinkingNodes(thinkingText.slice(shown)));
+        box.append(fresh);
+        while (box.childNodes.length > 60 && box.textContent.length > THINK_CHARS * 1.5) box.firstChild.remove();
+      } else {
+        let tail = thinkingText.length > THINK_CHARS ? thinkingText.slice(-THINK_CHARS) : thinkingText;
+        if (tail.length < thinkingText.length) tail = "…" + tail.slice(tail.indexOf(" ") + 1);
+        box.replaceChildren(...thinkingNodes(tail));
+      }
+      box.dataset.shown = String(thinkingText.length);
       if (pinned) box.scrollTop = box.scrollHeight;
+      drawStats();
+    }
+
+    function drawStats() {
+      if (!view || mode !== "live") return;
+      const target = {
+        tokens: progress ? progress.tokens : 0,
+        rate: progress && progress.rate ? progress.rate : 0,
+        words: thinkingText ? thinkingText.split(/\s+/).length : 0,
+      };
+      const from = { ...stats.shown };
+      const began = performance.now();
+      cancelAnimationFrame(stats.frame);
+      const step = (now) => {
+        const t = Math.min(1, (now - began) / 650);
+        const ease = 1 - Math.pow(1 - t, 3);
+        for (const key of Object.keys(target)) stats.shown[key] = from[key] + (target[key] - from[key]) * ease;
+        const parts = [];
+        if (stats.shown.words >= 1) parts.push(Math.round(stats.shown.words).toLocaleString("en-US") + " words of reasoning");
+        if (stats.shown.tokens >= 1) parts.push("≈" + Math.round(stats.shown.tokens).toLocaleString("en-US") + " tokens of code");
+        if (stats.shown.rate >= 1) parts.push(Math.round(stats.shown.rate) + " tok/s");
+        view.statLine.textContent = parts.join(" · ");
+        view.statLine.hidden = !parts.length;
+        if (t < 1) stats.frame = requestAnimationFrame(step);
+      };
+      stats.frame = requestAnimationFrame(step);
     }
 
     function schedule() {
@@ -663,10 +728,19 @@
         seenRepair = false;
         serial = 0;
         firstPass = null;
+        baseline = false;
+        if (info.baseline) {
+          const base = analyze(info.baseline);
+          firstPass = new Map(base.components.map((item) => [item.name, item.bodyHash]));
+          baseHashes = { style: base.styleHash, script: base.scriptHash };
+          baseline = true;
+        }
+        stats.shown = { tokens: 0, rate: 0, words: 0 };
         lastResult = null;
         latestCode = "";
         announced = "";
         thinkingText = "";
+        cancelAnimationFrame(stats.frame);
         clearTimeout(thinkingTimer);
         thinkingTimer = null;
         clearTimeout(pending);
@@ -676,7 +750,7 @@
       update(code, codeSerial) {
         if (!view || mode !== "live") return;
         if (codeSerial !== serial) {
-          if (serial && lastResult) {
+          if (serial && lastResult && !baseline) {
             firstPass = new Map(lastResult.components.map((item) => [item.name, item.bodyHash]));
           }
           serial = codeSerial;
@@ -721,6 +795,7 @@
       },
       setProgress(next) {
         progress = next || null;
+        drawStats();
         if (view && mode === "live" && (!lastResult || lastResult.phase === "plan")) drawPhases("plan");
       },
       refit() {

@@ -144,6 +144,11 @@
                 <button class="source-tab" id="source-tab" role="tab" aria-selected="false" aria-controls="source-panel" type="button">Source</button>
                 <button class="source-tab" id="board-tab" role="tab" aria-selected="false" aria-controls="board-panel" type="button">Board</button>
               </div>
+              <div class="zoom-controls" role="group" aria-label="Preview zoom">
+                <button class="source-tab" id="zoom-out" type="button" aria-label="Zoom out of the preview">−</button>
+                <button class="source-tab" id="zoom-reset" type="button" aria-label="Reset preview zoom">100%</button>
+                <button class="source-tab" id="zoom-in" type="button" aria-label="Zoom in to the preview">+</button>
+              </div>
               <button class="source-tab" id="inspect-toggle" type="button" aria-pressed="false">Point at a part</button>
               <button class="source-tab fullscreen-button" id="fullscreen-button" type="button">Fullscreen</button>
               <button class="source-tab" id="open-details" type="button">Details</button>
@@ -164,7 +169,9 @@
               <p>Choose a direction to build a runnable browser prototype.</p>
             </div>
             <div class="preview-panel" id="preview-panel" role="tabpanel" aria-labelledby="preview-tab" hidden>
-              <iframe id="prototype-frame" title="Runnable prototype preview" sandbox="allow-scripts"></iframe>
+              <div class="preview-zoom" id="preview-zoom">
+                <iframe id="prototype-frame" title="Runnable prototype preview" sandbox="allow-scripts"></iframe>
+              </div>
             </div>
             <div class="board-panel" id="board-panel" role="tabpanel" aria-label="Build board" hidden></div>
             <div class="source-panel" id="source-panel" role="tabpanel" aria-labelledby="source-tab" hidden>
