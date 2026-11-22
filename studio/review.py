@@ -51,7 +51,7 @@ REVIEW_FORMAT = {
                     "properties": {
                         "criterion": {"type": "string"},
                         "status": {"type": "string", "enum": list(STATUSES)},
-                        "evidence": {"type": "string", "maxLength": 300},
+                        "evidence": {"type": "string", "maxLength": 700},
                         "area": {"type": "string", "maxLength": 80},
                     },
                     "required": ["criterion", "status", "evidence", "area"],
@@ -246,7 +246,7 @@ def parse_review(raw: str, existing: list[dict], revision_id: str) -> dict:
         merged.append({
             **criterion,
             "status": status,
-            "evidence": str(item.get("evidence") or "No evidence was given.")[:300],
+            "evidence": str(item.get("evidence") or "No evidence was given.")[:700],
             "area": str(item.get("area") or "")[:80],
         })
     craft = {}

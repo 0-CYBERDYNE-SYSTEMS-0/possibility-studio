@@ -968,6 +968,8 @@
     if (!project) return;
     $("#active-project-title").textContent = project.title;
     $("#active-project-brief").textContent = project.brief;
+    $("#active-project-brief").classList.remove("is-open");
+    $("#active-project-brief").title = "Show the full brief";
     $("#project-reference-label").textContent = project.reference_url ? "· visual reference attached" : "";
     const reference = $("#reference-preview");
     reference.hidden = !project.reference_url;
@@ -1783,6 +1785,10 @@
     $("#preview-tab").addEventListener("click", () => switchView("preview"));
     $("#source-tab").addEventListener("click", () => switchView("source"));
     $("#board-tab").addEventListener("click", () => switchView("board"));
+    $("#active-project-brief").addEventListener("click", () => {
+      $("#active-project-brief").classList.add("is-open");
+      $("#active-project-brief").title = "";
+    });
     $("#reference-image").addEventListener("change", () => {
       const file = $("#reference-image").files[0];
       $("#upload-name").textContent = file ? file.name : "＋ Reference image";

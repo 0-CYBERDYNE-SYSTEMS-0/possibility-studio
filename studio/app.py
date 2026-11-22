@@ -802,7 +802,7 @@ def _clean_direction(card, raw: str | None = None) -> dict:
         cleaned["signature"] = signature.strip()
     techniques = card.get("techniques")
     if isinstance(techniques, list):
-        kept = [item.strip() for item in techniques if isinstance(item, str) and item.strip() and len(item) <= 80][:5]
+        kept = [item.strip() for item in techniques if isinstance(item, str) and item.strip() and len(item) <= 200][:5]
         if kept:
             cleaned["techniques"] = kept
     cleaned["layout"] = "generated"
