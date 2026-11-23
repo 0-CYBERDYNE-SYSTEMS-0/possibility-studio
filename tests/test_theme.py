@@ -29,6 +29,20 @@ a{color:#fa0}
 </body></html>"""
 
 
+def test_literal_changes_preserve_selectors_and_apply_simultaneously():
+    from studio.theme import apply_changes, parse_theme
+
+    source = '<style>#abc { color: #abc; background: #fff }</style><div id="abc"></div>'
+    changes = [
+        {"kind": "literal", "from": "#aabbcc", "value": "#ffffff"},
+        {"kind": "literal", "from": "#ffffff", "value": "#ff0000"},
+    ]
+    assert parse_theme(source)["literals"][0]["uses"] == 1
+    assert apply_changes(source, changes) == (
+        '<style>#abc { color: #ffffff; background: #ff0000 }</style><div id="abc"></div>'
+    )
+
+
 def build_themed(client, monkeypatch) -> tuple[str, list]:
     calls = install_provider_mock(monkeypatch)
     configure_provider(client)

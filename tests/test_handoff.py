@@ -205,6 +205,15 @@ def test_handoff_exports_asset_snapshot_with_manifest(client, monkeypatch):
     assert "data:image/png;base64," in read(archive, "index.html")
 
 
+def test_plain_handoff_files_reject_secret_markers():
+    import pytest
+    from studio.handoff import build_handoff
+
+    for name in ("index.html", "versions/old.html", "project.json"):
+        with pytest.raises(ValueError):
+            build_handoff("site", {}, {name: "provider.example.com"}, {}, ["provider.example.com"], "")
+
+
 def test_secret_lines_are_removed_and_key_in_brief_fails(client, monkeypatch):
     configure_provider(client)
     client.put("/api/settings", headers=same_origin(), json={

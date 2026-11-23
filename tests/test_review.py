@@ -216,6 +216,21 @@ def test_manual_review_conflicts_while_running_and_unknown_is_404(client, monkey
     assert client.post(f"/api/revisions/{revision_id}/review", headers=same_origin()).status_code == 409
 
 
+def test_review_merge_preserves_concurrent_criteria_edits(client, monkeypatch):
+    from studio.review import clean_criteria, load_criteria, merge_review_criteria, save_criteria
+
+    _, alternative_id, _ = build_revision(client, monkeypatch)
+    root = client.app.state.data_dir
+    existing = clean_criteria([{"text": "Original"}])
+    current = clean_criteria([{"text": "User edit"}])
+    added = clean_criteria([{"text": "Review addition"}])
+    save_criteria(root, alternative_id, current)
+    merge_review_criteria(root, alternative_id, existing, existing + added)
+    assert [item["text"] for item in load_criteria(root, alternative_id)] == [
+        "User edit", "Review addition"
+    ]
+
+
 def test_criteria_created_then_merged_with_an_edit_criterion(client, monkeypatch):
     revision_id, alternative_id, harness = build_revision(client, monkeypatch)
     first = run_review(client, revision_id)

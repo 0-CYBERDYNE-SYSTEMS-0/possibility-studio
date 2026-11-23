@@ -177,6 +177,23 @@ def save_criteria(root: Path, alternative_id: str, criteria: list[dict]) -> None
         )
 
 
+
+def merge_review_criteria(root: Path, alternative_id: str, existing: list[dict], reviewed: list[dict]) -> None:
+    """Add newly suggested criteria without restoring an outdated snapshot."""
+    old_ids = {item["id"] for item in existing}
+    additions = [item for item in reviewed if item["id"] not in old_ids]
+    with connect(root, immediate=True) as db:
+        row = db.execute(
+            "SELECT criteria_json FROM alternative_criteria WHERE alternative_id = ?", (alternative_id,)
+        ).fetchone()
+        current = json_load(row["criteria_json"]) if row else []
+        merged = clean_criteria([*current, *additions])
+        db.execute(
+            "INSERT INTO alternative_criteria(alternative_id, criteria_json, updated_at) VALUES(?,?,?) "
+            "ON CONFLICT(alternative_id) DO UPDATE SET criteria_json=excluded.criteria_json, "
+            "updated_at=excluded.updated_at", (alternative_id, json_dump(merged), now()),
+        )
+
 def component_names(source: str) -> list[str]:
     names = re.findall(r'data-component\s*=\s*["\']([^"\']{1,80})["\']', source)
     return list(dict.fromkeys(names))[:40]
@@ -519,7 +536,7 @@ async def _run_review(app: FastAPI, review_id: str, auto: bool) -> None:
         )
         result = parse_review(response["content"], existing, revision["id"])
         adjusted = apply_overrides(result, checks)
-        save_criteria(root, revision["alternative_id"], result["criteria"])
+        merge_review_criteria(root, revision["alternative_id"], existing, result["criteria"])
         improve_id = None
         if auto and config.auto_improve and result["verdict"] in ("improve", "broken") \
                 and not _produced_by_improve(root, revision):

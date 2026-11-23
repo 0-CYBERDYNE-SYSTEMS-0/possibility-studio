@@ -219,6 +219,8 @@ def build_handoff(
         or any(api_key.encode("utf-8") in value for value in blobs.values())
     ):
         raise ValueError(SECRET_MESSAGE)
+    if any(skill_tools.has_secret(value, markers) for value in plain.values()):
+        raise ValueError(SECRET_MESSAGE)
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
         for path, value in docs.items():

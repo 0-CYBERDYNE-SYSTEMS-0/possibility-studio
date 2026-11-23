@@ -28,6 +28,27 @@ _LITERAL = re.compile(
 )
 
 
+# Only scan CSS declaration values and numeric literals inside scripts.
+_CSS_VALUE = re.compile(r"(?:^|[;{])\s*[\w-]+\s*:\s*([^;{}]+)")
+_STYLE = re.compile(r"<style\b[^>]*>(.*?)</style\s*>", re.I | re.S)
+_STYLE_ATTR = re.compile(r"\bstyle\s*=\s*([\"'])(.*?)\1", re.I | re.S)
+_SCRIPT = re.compile(r"<script\b[^>]*>(.*?)</script\s*>", re.I | re.S)
+
+def _literal_matches(source: str):
+    css_spans = []
+    for block in _STYLE.finditer(source):
+        css_spans.extend((block.start(1) + m.start(1), block.start(1) + m.end(1))
+                         for m in _CSS_VALUE.finditer(block.group(1)))
+    for block in _STYLE_ATTR.finditer(source):
+        css_spans.extend((block.start(2) + m.start(1), block.start(2) + m.end(1))
+                         for m in _CSS_VALUE.finditer(block.group(2)))
+    scripts = [m.span(1) for m in _SCRIPT.finditer(source)]
+    for match in _LITERAL.finditer(source):
+        contexts = scripts if match.group("js") else css_spans
+        if any(start <= match.start() < end for start, end in contexts):
+            yield match
+
+
 class ThemeChange(BaseModel):
     kind: Literal["var", "literal"]
     name: str | None = Field(default=None, max_length=80)
@@ -74,7 +95,7 @@ def parse_theme(source: str) -> dict[str, Any]:
         if _HEX_ONLY.fullmatch(item["value"]):
             var_colors.setdefault(normalize_hex(item["value"]), []).append(item["name"])
     counts: dict[str, int] = {}
-    for match in _LITERAL.finditer(source):
+    for match in _literal_matches(source):
         if any(start <= match.start() < end for start, end in spans):
             continue
         color = normalize_hex(match.group("hex")) if match.group("hex") else "#" + match.group("js").lower()
@@ -111,37 +132,31 @@ def clean_changes(changes: list[ThemeChange]) -> list[dict[str, str]]:
 
 
 def apply_changes(source: str, changes: list[dict[str, str]]) -> str:
+    hits = []
+    spans = [m.span("value") for m, _, _ in _declarations(source)]
     for change in changes:
+        found_hits = []
         if change["kind"] == "var":
-            matches = [m for m, name, _ in _declarations(source) if name == change["name"]]
-            if not matches:
-                _fail("A variable name was not found in this version.")
-            for match in reversed(matches):
-                start, end = match.span("value")
-                raw = match.group("value")
-                tail = _IMPORTANT.search(raw)
-                keep = len(raw) - len(raw.rstrip())
-                suffix = tail.group(0) if tail else raw[len(raw) - keep:]
-                source = source[:start] + change["value"] + suffix + source[end:]
-            continue
-        spans = [m.span("value") for m, _, _ in _declarations(source)]
-        new = change["value"]
-        hits = []
-        for match in _LITERAL.finditer(source):
-            if any(start <= match.start() < end for start, end in spans):
-                continue
-            if match.group("hex"):
-                found = normalize_hex(match.group("hex")) == change["from"]
-                replacement = new
-            else:
-                found = len(change["from"]) == 7 and "#" + match.group("js").lower() == change["from"]
-                replacement = "0x" + new[1:7]
-            if found:
-                hits.append((match.start(), match.end(), replacement))
-        if not hits:
+            for match, name, _ in _declarations(source):
+                if name == change["name"]:
+                    raw = match.group("value")
+                    tail = _IMPORTANT.search(raw)
+                    keep = len(raw) - len(raw.rstrip())
+                    suffix = tail.group(0) if tail else raw[len(raw) - keep:]
+                    found_hits.append((*match.span("value"), change["value"] + suffix))
+        else:
+            for match in _literal_matches(source):
+                if any(start <= match.start() < end for start, end in spans):
+                    continue
+                color = normalize_hex(match.group("hex")) if match.group("hex") else "#" + match.group("js").lower()
+                if color == change["from"]:
+                    replacement = change["value"] if match.group("hex") else "0x" + change["value"][1:7]
+                    found_hits.append((match.start(), match.end(), replacement))
+        if not found_hits:
             _fail("A color to replace was not found in this version.")
-        for start, end, replacement in reversed(hits):
-            source = source[:start] + replacement + source[end:]
+        hits.extend(found_hits)
+    for start, end, replacement in sorted(hits, reverse=True):
+        source = source[:start] + replacement + source[end:]
     return source
 
 
