@@ -1419,6 +1419,13 @@ body[data-view="shape"] .tool-panel { border-radius: var(--radius); box-shadow: 
   .welcome-kicker { font-size: 10px; padding: 5px 10px 5px 8px; }
   .recent-list .project-list-item { min-height: 0; }
 }
+@media (max-width: 400px) {
+  .topbar { padding: 0 10px; }
+  .wordmark { gap: 8px; }
+  .wordmark-light { display: none; }
+  .settings-trigger { padding: 4px 6px; white-space: normal; line-height: 1.15; text-align: center; }
+  .welcome-kicker { white-space: nowrap; font-size: 9.5px; }
+}
 @media (prefers-reduced-motion: reduce) {
   .motion-ready [data-reveal]:not(.is-revealed) { opacity: 1; translate: none; }
   .welcome-center > * { filter: none; }
