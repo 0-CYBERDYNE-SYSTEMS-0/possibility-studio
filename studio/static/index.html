@@ -7,6 +7,7 @@
   <title>Possibility Studio</title>
   <script src="/static/theme.js"></script>
   <link rel="stylesheet" href="/static/studio.css">
+  <script src="/static/vendor/prism.js" defer></script>
   <script src="/static/board.js" defer></script>
   <script src="/static/picker.js" defer></script>
   <script src="/static/app.js" defer></script>
@@ -280,8 +281,9 @@
         <label class="field-label" for="provider-url">Chat completions URL</label>
         <input id="provider-url" type="url" required placeholder="https://…/v1/chat/completions" autocomplete="url">
         <label class="field-label" for="provider-model">Model</label>
-        <select id="provider-model"></select>
-        <input id="provider-model-custom" maxlength="200" placeholder="Model ID, for example vendor/model-name" hidden>
+        <input id="provider-model" list="provider-model-list" maxlength="200" autocomplete="off" spellcheck="false" placeholder="Search models or type a model ID">
+        <datalist id="provider-model-list"></datalist>
+        <p class="field-hint" id="provider-model-hint" aria-live="polite"></p>
         <label class="field-label" for="provider-key">API key <span id="key-state">Not configured</span></label>
         <input id="provider-key" type="password" maxlength="4096" autocomplete="new-password" placeholder="Leave blank to keep the saved key">
         <h3 class="settings-group">Limits</h3>
@@ -304,7 +306,7 @@
         <label class="checkbox-line"><input id="review-enabled" type="checkbox"><span><b>Review every new version</b><small>An independent model looks at screenshots and grades them against the success criteria. Needs image input.</small></span></label>
         <label class="checkbox-line"><input id="auto-improve" type="checkbox"><span><b>Improve once when a review fails</b><small>Runs one improve edit automatically. It costs about as much as one edit.</small></span></label>
         <label class="field-label" for="review-model">Review model <span>Optional</span></label>
-        <input id="review-model" maxlength="200" placeholder="Same as the main model">
+        <input id="review-model" list="provider-model-list" maxlength="200" autocomplete="off" spellcheck="false" placeholder="Same as the main model">
         <p class="field-hint">A different model that accepts images judges more independently.</p>
         <p class="settings-warning" id="settings-warning" role="status"></p>
         <p class="settings-error" id="settings-error" role="alert" hidden></p>

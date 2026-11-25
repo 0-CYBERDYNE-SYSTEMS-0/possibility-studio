@@ -1437,3 +1437,15 @@ body[data-view="shape"] .tool-panel { border-radius: var(--radius); box-shadow: 
   .welcome-center > * { filter: none; }
   body.has-activity .mark i { animation: none; }
 }
+
+/* Source view syntax colors */
+.source-panel .token.comment, .source-panel .token.prolog, .source-panel .token.doctype, .source-panel .token.cdata { color: #8a958e; font-style: italic; }
+.source-panel .token.punctuation { color: #a9a294; }
+.source-panel .token.tag, .source-panel .token.selector { color: #ec9f78; }
+.source-panel .token.attr-name, .source-panel .token.property { color: #dcc68c; }
+.source-panel .token.attr-value, .source-panel .token.string, .source-panel .token.url { color: #a9cd8f; }
+.source-panel .token.keyword, .source-panel .token.atrule, .source-panel .token.important { color: #c9a6e4; }
+.source-panel .token.function, .source-panel .token.class-name { color: #8fc6db; }
+.source-panel .token.number, .source-panel .token.boolean, .source-panel .token.constant { color: #e8c27d; }
+.source-panel .token.operator, .source-panel .token.entity { color: #d3ccbc; }
+.source-panel .token.regex { color: #d9aa7c; }

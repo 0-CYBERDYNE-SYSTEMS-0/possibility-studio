@@ -17,3 +17,11 @@ Build: `esbuild entry.js --bundle --format=iife --platform=browser --target=es20
 SHA-256: `2b54aaeb5e7bb8b9c62b1b98b82ea621d08fb12e754ea08bc83c5801652aecc6`.
 
 Generated source may use global THREE and THREE.GLTFLoader. The server inlines this bundle when needed and embeds approved revision assets as data URLs; arbitrary external network access remains blocked. GLB inputs must be self-contained and not require external sidecar files or remote decoder services.
+
+# Bundled Prism highlighter
+
+Pinned upstream package: `prismjs@1.30.0` from https://registry.npmjs.org/prismjs/1.30.0 (tarball integrity checked).
+Upstream project: https://github.com/PrismJS/prism. MIT license retained in PRISM-LICENSE.txt.
+`prism.js` sets `window.Prism = { manual: true }`, then joins `components/prism-{core,markup,css,clike,javascript}.min.js` in that order. The workbench uses it only to color the Source view.
+
+SHA-256: `9d6c85e3be1cc6871e0a4f9efc764f3963954a41c7aa50cb3bb1e15ebb9ec833`.

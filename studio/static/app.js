@@ -4,7 +4,7 @@
   const $ = (selector, root = document) => root.querySelector(selector);
   const state = {
     settings: { ready: false, key_configured: false },
-    popularModels: [],
+    providerModels: [],
     targets: [],
     suggestToken: 0,
     project: null,
@@ -1161,6 +1161,8 @@
       );
       $("#revision-model").textContent = revision.model || "Configured provider";
       $("#source-code").textContent = revision.source_html;
+      $("#source-code").dataset.lit = "";
+      if (!$("#source-panel").hidden) highlightSource();
       clearTargets();
       $("#prototype-frame").src = revision.preview_url + "?v=" + encodeURIComponent(revision.created_at);
       $("#export-link").href = revision.export_url;
@@ -1681,49 +1683,56 @@
     window.scrollTo({ top: 0, behavior: "smooth" });
   }
 
-  const CUSTOM_MODEL = "__custom__";
-
   function presetById(id) {
     return (state.settings.presets || []).find((preset) => preset.id === id);
   }
 
   function selectedModel() {
-    const choice = $("#provider-model").value;
-    return choice === CUSTOM_MODEL ? $("#provider-model-custom").value.trim() : choice;
+    return $("#provider-model").value.trim();
   }
 
-  function syncCustomModel() {
-    $("#provider-model-custom").hidden = $("#provider-model").value !== CUSTOM_MODEL;
-  }
-
-  function fillModelSuggestions(preset, current) {
-    const live = preset && preset.id === "openrouter" ? state.popularModels : [];
-    const models = [...new Set([...(preset ? preset.models : []), ...live])];
-    $("#provider-model").replaceChildren(
-      ...models.map((model) => new Option(model, model)),
-      new Option("Custom model ID…", CUSTOM_MODEL),
-    );
-    const listed = models.includes(current);
-    $("#provider-model").value = listed ? current : CUSTOM_MODEL;
-    $("#provider-model-custom").value = listed ? "" : current;
-    syncCustomModel();
-  }
-
-  async function loadPopularModels() {
-    try {
-      state.popularModels = (await api("/api/provider-models")).models;
-    } catch {
-      state.popularModels = [];
+  function fillModelList() {
+    const preset = presetById($("#provider-preset").value);
+    const listed = new Map((preset ? preset.models : []).map((id) => [id, ""]));
+    for (const model of state.providerModels) {
+      if (!listed.get(model.id)) listed.set(model.id, model.name);
     }
-    fillModelSuggestions(presetById($("#provider-preset").value), selectedModel());
+    $("#provider-model-list").replaceChildren(...[...listed].map(([id, name]) => {
+      const option = document.createElement("option");
+      option.value = id;
+      if (name) option.label = name;
+      return option;
+    }));
+  }
+
+  async function loadProviderModels() {
+    const url = $("#provider-url").value.trim();
+    const hint = $("#provider-model-hint");
+    state.providerModels = [];
+    fillModelList();
+    hint.textContent = url ? "Loading this provider's models…" : "";
+    if (!url) return;
+    let result;
+    try {
+      result = await api("/api/provider-models?url=" + encodeURIComponent(url));
+    } catch (error) {
+      result = { models: [], detail: error.message };
+    }
+    if ($("#provider-url").value.trim() !== url) return;
+    state.providerModels = result.models;
+    fillModelList();
+    hint.textContent = result.models.length
+      ? result.models.length + " models from this provider. Type to search."
+      : result.detail || "The provider's model list is unavailable. Type a model ID.";
   }
 
   function selectPreset() {
     const preset = presetById($("#provider-preset").value);
     if (preset && preset.url) $("#provider-url").value = preset.url;
-    let current = selectedModel();
-    if (preset && preset.models.length && !preset.models.includes(current)) current = preset.models[0];
-    fillModelSuggestions(preset, current);
+    if (preset && preset.models.length && !preset.models.includes(selectedModel())) {
+      $("#provider-model").value = preset.models[0];
+    }
+    loadProviderModels();
   }
 
   function fillSettingsForm() {
@@ -1731,7 +1740,8 @@
     $("#provider-preset").replaceChildren(...presets.map((preset) => new Option(preset.label, preset.id)));
     const match = presets.find((preset) => preset.url && preset.url === state.settings.provider_url);
     $("#provider-preset").value = match ? match.id : "custom";
-    fillModelSuggestions(presetById($("#provider-preset").value), state.settings.model || "");
+    $("#provider-model").value = state.settings.model || "";
+    fillModelList();
     $("#provider-url").value = state.settings.provider_url || "";
     $("#code-max-tokens").value = state.settings.code_max_tokens || 12000;
     $("#request-timeout").value = state.settings.request_timeout || 180;
@@ -1753,7 +1763,7 @@
     await loadSettings();
     fillSettingsForm();
     $("#settings-dialog").showModal();
-    loadPopularModels();
+    loadProviderModels();
   }
 
   async function saveSettings(event) {
@@ -1790,12 +1800,20 @@
     }
   }
 
+  function highlightSource() {
+    const code = $("#source-code");
+    if (code.dataset.lit === "1" || !window.Prism) return;
+    code.innerHTML = window.Prism.highlight(code.textContent, window.Prism.languages.markup, "markup");
+    code.dataset.lit = "1";
+  }
+
   function switchView(view) {
     for (const name of ["preview", "source", "board"]) {
       $("#" + name + "-panel").hidden = name !== view;
       $("#" + name + "-tab").classList.toggle("active", name === view);
       $("#" + name + "-tab").setAttribute("aria-selected", String(name === view));
     }
+    if (view === "source") highlightSource();
     if (view === "board" && state.revision) {
       state.board.showSaved(boardMeta(state.revision.alternative_id), state.revision.source_html);
     }
@@ -1822,7 +1840,7 @@
     $("#open-settings").addEventListener("click", openSettings);
     $("#settings-form").addEventListener("submit", saveSettings);
     $("#provider-preset").addEventListener("change", selectPreset);
-    $("#provider-model").addEventListener("change", syncCustomModel);
+    $("#provider-url").addEventListener("change", loadProviderModels);
     $("#clear-key-button").addEventListener("click", () => {
       if (!state.settings.key_configured) return;
       state.clearKeyNext = true;

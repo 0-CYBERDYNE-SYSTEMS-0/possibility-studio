@@ -18,6 +18,7 @@ from studio.app import create_app
 from studio.provider import ProviderError, ProviderSettings, chat_completion
 from studio.assets import render_assets, validate_asset
 from studio import progress
+from studio import provider as provider_module
 from studio.checks import _format_overflow_error
 from studio.store import connect, json_dump, now
 
@@ -447,19 +448,63 @@ def test_settings_redact_keys_from_reads_and_validation_errors(client):
     assert "input" not in rejected.text
 
 
-def test_provider_models_route_returns_popular_list_and_degrades_offline(client, monkeypatch):
-    async def popular(limit):
-        return ["one/model", "two/model"][:limit]
+def test_provider_models_route_lists_saved_and_preset_urls_only(client, monkeypatch):
+    configure_provider(client)
+    calls = []
 
-    async def unreachable(limit):
+    async def listed(url, key=""):
+        calls.append((url, key))
+        return [{"id": "one/model", "name": "One"}]
+
+    async def unreachable(url, key=""):
         raise httpx.ConnectError("offline")
 
-    monkeypatch.setattr(app_module, "popular_openrouter_models", popular)
-    assert client.get("/api/provider-models").json() == {
-        "models": ["one/model", "two/model"], "source": "openrouter-popular",
+    monkeypatch.setattr(app_module, "list_models", listed)
+    saved = client.get("/api/provider-models", params={"url": PROVIDER_URL})
+    assert saved.json() == {"models": [{"id": "one/model", "name": "One"}], "source": "provider"}
+    preset = client.get(
+        "/api/provider-models", params={"url": "https://openrouter.ai/api/v1/chat/completions"}
+    )
+    assert preset.status_code == 200
+    assert calls == [
+        (PROVIDER_URL, API_KEY),
+        ("https://openrouter.ai/api/v1/chat/completions", ""),
+    ]
+    other = client.get("/api/provider-models", params={"url": "https://elsewhere.example/v1/chat/completions"})
+    assert other.status_code == 422
+    assert API_KEY not in other.text
+    monkeypatch.setattr(app_module, "list_models", unreachable)
+    assert client.get("/api/provider-models", params={"url": PROVIDER_URL}).json() == {
+        "models": [], "source": "unavailable",
     }
-    monkeypatch.setattr(app_module, "popular_openrouter_models", unreachable)
-    assert client.get("/api/provider-models").json() == {"models": [], "source": "unavailable"}
+
+
+def test_list_models_keeps_only_chat_completion_models(monkeypatch):
+    seen = {}
+
+    def reply(request):
+        seen["url"] = str(request.url)
+        seen["auth"] = request.headers.get("authorization")
+        return httpx.Response(200, json={"data": [
+            {"id": "chat/plain", "name": "Plain"},
+            {"id": "chat/typed", "type": "chat"},
+            {"id": "embed/one", "type": "embedding"},
+            {"id": "messages/only", "supported_endpoints": ["/messages"]},
+            {"id": "both/endpoints", "supported_endpoints": ["/chat/completions", "/messages"]},
+            {"name": "no id"},
+        ]})
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        provider_module.httpx, "AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(reply), **kwargs),
+    )
+    models = asyncio.run(provider_module.list_models("https://lister.example/v1/chat/completions", "k"))
+    assert [model["id"] for model in models] == ["chat/plain", "chat/typed", "both/endpoints"]
+    assert models[0]["name"] == "Plain" and models[1]["name"] == ""
+    assert seen == {"url": "https://lister.example/v1/models", "auth": "Bearer k"}
+    with pytest.raises(ValueError):
+        provider_module.models_url("https://lister.example/v1/responses")
 
 
 def test_generation_without_provider_fails_with_setup_message(client, monkeypatch):

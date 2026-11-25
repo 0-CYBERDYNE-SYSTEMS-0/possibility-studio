@@ -21,13 +21,12 @@ class ProviderError(Exception):
 
 
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
-OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"
 OPENCODE_GO_URL = "https://opencode.ai/inference/go/openai/v1/chat/completions"
 COMMAND_CODE_URL = "https://api.commandcode.ai/provider/v1/chat/completions"
 CLINE_PASS_URL = "https://api.cline.bot/api/v1/chat/completions"
 OPENCODE_SESSION = uuid.uuid4().hex
-POPULAR_TTL_SECONDS = 3600
-_popular_cache: dict = {"at": 0.0, "ids": []}
+MODELS_TTL_SECONDS = 3600
+_models_cache: dict[tuple[str, str], tuple[float, list[dict]]] = {}
 
 PROVIDER_PRESETS = (
     {
@@ -363,19 +362,35 @@ async def chat_completion(
     return {"content": content, "model": config.model}
 
 
-async def popular_openrouter_models(limit: int) -> list[str]:
-    """Most-used OpenRouter model IDs, free variants excluded, cached for an hour."""
-    if _popular_cache["ids"] and time.monotonic() - _popular_cache["at"] < POPULAR_TTL_SECONDS:
-        return _popular_cache["ids"][:limit]
+def models_url(chat_url: str) -> str:
+    """The OpenAI-compatible model list that sits beside a chat-completions URL."""
+    if not _valid_url(chat_url) or not urlsplit(chat_url).path.endswith("/chat/completions"):
+        raise ValueError("Use a chat-completions URL.")
+    return chat_url[: -len("/chat/completions")] + "/models"
+
+
+async def list_models(chat_url: str, api_key: str = "") -> list[dict]:
+    """Every chat model the provider lists, cached for an hour per URL and key."""
+    cached = _models_cache.get((chat_url, api_key))
+    if cached and time.monotonic() - cached[0] < MODELS_TTL_SECONDS:
+        return cached[1]
+    url = models_url(chat_url)
+    headers = {"Authorization": "Bearer " + api_key} if api_key else {}
+    params = {"sort": "most-popular"} if urlsplit(url).hostname == "openrouter.ai" else None
     async with httpx.AsyncClient(timeout=15) as client:
-        response = await client.get(
-            OPENROUTER_MODELS_URL, params={"sort": "most-popular", "limit": "40"}
-        )
+        response = await client.get(url, headers=headers, params=params)
     response.raise_for_status()
-    ids = [
-        item["id"] for item in response.json()["data"]
-        if not item["id"].endswith(":free")
-    ]
-    _popular_cache.update(at=time.monotonic(), ids=ids)
-    return ids[:limit]
+    models = []
+    for item in response.json()["data"]:
+        if not isinstance(item, dict) or not isinstance(item.get("id"), str):
+            continue
+        if "type" in item and item["type"] != "chat":
+            continue
+        endpoints = item.get("supported_endpoints")
+        if isinstance(endpoints, list) and "/chat/completions" not in endpoints:
+            continue
+        name = item.get("name")
+        models.append({"id": item["id"], "name": name if isinstance(name, str) else ""})
+    _models_cache[(chat_url, api_key)] = (time.monotonic(), models)
+    return models
 

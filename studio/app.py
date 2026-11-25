@@ -36,7 +36,7 @@ from .provider import (
     PROVIDER_PRESETS,
     ProviderError,
     chat_completion,
-    popular_openrouter_models,
+    list_models,
     settings as provider_settings,
     validate_settings,
 )
@@ -1725,12 +1725,20 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
         }
 
     @app.get("/api/provider-models")
-    async def provider_models(request: Request):
+    async def provider_models(request: Request, url: str = ""):
+        config = provider_settings(request.app.state.data_dir)
+        allowed = {preset["url"] for preset in PROVIDER_PRESETS if preset["url"]}
+        if config.provider_url:
+            allowed.add(config.provider_url)
+        if url not in allowed:
+            raise HTTPException(422, "Save this URL in Settings to list its models.")
+        saved_host = urlsplit(config.provider_url).hostname if config.provider_url else None
+        key = config.api_key if saved_host and urlsplit(url).hostname == saved_host else ""
         try:
-            models = await popular_openrouter_models(20)
+            models = await list_models(url, key)
         except (httpx.HTTPError, KeyError, TypeError, ValueError):
             return {"models": [], "source": "unavailable"}
-        return {"models": models, "source": "openrouter-popular"}
+        return {"models": models, "source": "provider"}
 
     @app.put("/api/settings")
     async def put_settings(body: SettingsInput, request: Request):
