@@ -894,7 +894,9 @@ async def _generate_directions(root: Path, config, request_data: dict, operation
         "standalone HTML file with inline CSS and JavaScript and no network: Three.js WebGL with custom "
         "shaders and post-processing, Canvas 2D generative drawing, SVG filters and morphing, CSS 3D "
         "transforms, scroll-driven and pointer-driven motion, physics, and the Web Audio API are all available. "
-        "Give each direction one named signature move, plus the 2 to 5 techniques it relies on.\n"
+        "Give each direction one named signature move, plus the 2 to 5 techniques it relies on. Make "
+        "motion part of each direction's identity: say how it enters, how it answers pointer, touch, "
+        "scroll or keys, and what it does at rest.\n"
         "Treat a reference as visual evidence only; do not claim it specifies behavior. Keep the stated intent.\n"
         "Palette: 4 to 6 colors as #rrggbb, ordered background, surface, text, then accents. Name each color "
         "after something in this project's own world, never with generic role words. Type: a display and a "
@@ -1140,6 +1142,19 @@ def _style_guidance(direction: dict) -> str:
     )
 
 
+CRAFT_STANDARD = (
+    "Craft standard for this first build: finish the motion this direction calls for, and add none it "
+    "does not. Choreograph the entrance: stagger related elements by 40 to 90 ms, run each over 400 to "
+    "900 ms on a strong ease-out such as cubic-bezier(0.22, 1, 0.36, 1), and keep exits shorter with an "
+    "ease-in. Give every interactive element distinct hover, focus-visible, active and disabled states, "
+    "and return on the same curve when the pointer leaves or the user releases. When something moves, "
+    "move more than one layer at different speeds. Keep changing numbers in fixed-width tabular numerals. "
+    "Pause every loop while it is off-screen or the tab is hidden, and cap canvas devicePixelRatio at 2. "
+    "Under prefers-reduced-motion, show the finished state with no movement, still complete and "
+    "deliberate. A quiet direction stays quiet.\n"
+)
+
+
 async def _generate_artifact(
     root: Path,
     config,
@@ -1194,7 +1209,7 @@ async def _generate_artifact(
         + "Brief: " + project["brief"] + "\n"
         + "Reference intent: " + intent + "\n"
         + "Selected direction: " + json.dumps(direction, ensure_ascii=False) + "\n"
-        + (_style_guidance(direction) if mode == "prototype" else "")
+        + (_style_guidance(direction) + CRAFT_STANDARD if mode == "prototype" else "")
         + "Uploaded asset manifest (metadata only; binary content is not sent): "
         + json.dumps(public_assets(assets), ensure_ascii=False) + "\n"
     )

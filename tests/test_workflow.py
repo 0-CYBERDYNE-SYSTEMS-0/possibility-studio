@@ -311,6 +311,9 @@ def test_sample_workflow_refines_immutably_and_reopens_without_generation(client
     refine_prompt = next(text for text in prompts if "Refine the existing source" in text)
     assert "--color-" in prototype_prompt
     assert "--color-" not in refine_prompt
+    assert "Craft standard" in prototype_prompt
+    assert "Craft standard" not in refine_prompt
+    assert "how it enters" in calls[0]["messages"][0]["content"]
     assert refined["status"] == "succeeded", refined.get("error")
     revision2_id = refined["result"]["revision_id"]
     revision2 = client.get(f"/api/revisions/{revision2_id}").json()
