@@ -297,6 +297,13 @@
     if (!progress) return;
     const percent = Math.min(100, Math.round((progress.tokens / progress.max_tokens) * 100));
     $("#build-bar-fill").style.width = percent + "%";
+    $("#build-bar-fill").style.setProperty("--pct", String(Math.max(percent, 1)));
+    const rateMeter = $("#rate-meter");
+    const level = Math.min(1, (progress.rate || 0) / 150);
+    const peak = Math.max(level, (Number(rateMeter.dataset.peak) || 0) * 0.92);
+    rateMeter.dataset.peak = String(peak);
+    rateMeter.style.setProperty("--level", level.toFixed(3));
+    rateMeter.style.setProperty("--peak", peak.toFixed(3));
     $("#build-bar").setAttribute("aria-valuenow", String(percent));
     $("#build-bar").classList.toggle("is-warn", percent >= 85);
     const number = (value) => value.toLocaleString("en-US");
@@ -538,14 +545,24 @@
       nav.append(empty);
       return;
     }
-    for (const project of projects.slice(0, 6)) {
+    projects.slice(0, 6).forEach((project, index) => {
       const recent = makeButton("project-list-item", "", () => openProject(project.id));
+      recent.dataset.spot = "";
+      recent.dataset.reveal = "";
+      const recentIndex = document.createElement("span");
+      recentIndex.className = "recent-index";
+      recentIndex.textContent = String(index + 1).padStart(2, "0");
       const recentName = document.createElement("span");
       recentName.className = "project-name";
       recentName.textContent = project.title;
-      recent.append(recentName);
+      const recentMeta = document.createElement("span");
+      recentMeta.className = "recent-meta";
+      const directions = project.alternative_count || 0;
+      recentMeta.textContent = directions + (directions === 1 ? " direction" : " directions")
+        + " · " + relativeTime(project.updated_at);
+      recent.append(recentIndex, recentName, recentMeta);
       $("#recent-list").append(recent);
-    }
+    });
     for (const project of projects) {
       const button = document.createElement("button");
       button.type = "button";
@@ -590,6 +607,13 @@
   function directionCard(direction, operationId) {
     const card = document.createElement("article");
     card.className = "direction-card";
+    card.dataset.spot = "";
+    card.dataset.reveal = "";
+    if (Array.isArray(direction.palette) && direction.palette.length) {
+      const hexes = direction.palette.map((item) => item.hex);
+      card.style.setProperty("--card-spectrum", "linear-gradient(90deg, " + hexes.join(", ") + ")");
+      card.style.setProperty("--card-glow", hexes[Math.min(3, hexes.length - 1)]);
+    }
     const axis = document.createElement("span");
     axis.className = "card-axis";
     axis.textContent = direction.axis;
@@ -1548,6 +1572,7 @@
         const button = document.createElement("button");
         button.type = "button";
         button.className = "next-step";
+        button.dataset.spot = "";
         button.disabled = state.busy;
         const kind = document.createElement("span");
         kind.className = "next-step-kind";
@@ -2499,7 +2524,7 @@ const VERDICTS = { ship: "Ready to ship", improve: "Worth improving", broken: "B
       const dark = current() === "dark";
       toggle.setAttribute("aria-pressed", String(dark));
       toggle.textContent = "Theme: " + (dark ? "Dark" : "Light");
-      document.querySelector('meta[name="theme-color"]').content = dark ? "#1b2130" : "#f2eee5";
+      document.querySelector('meta[name="theme-color"]').content = dark ? "#11100e" : "#f2eee5";
     };
     toggle.addEventListener("click", () => {
       const next = current() === "dark" ? "light" : "dark";
@@ -2533,7 +2558,7 @@ const VERDICTS = { ship: "Ready to ship", improve: "Worth improving", broken: "B
       for (const menu of menus) {
         if (!menu.open) continue;
         const inside = menu.contains(event.target);
-        if (!inside || event.target.closest(".menu-panel button")) menu.open = false;
+        if (!inside || event.target.closest(".menu-panel button, .menu-panel a")) menu.open = false;
       }
     });
     document.addEventListener("keydown", (event) => {

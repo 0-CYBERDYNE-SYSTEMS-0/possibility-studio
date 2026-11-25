@@ -10,6 +10,8 @@
   <script src="/static/board.js" defer></script>
   <script src="/static/picker.js" defer></script>
   <script src="/static/app.js" defer></script>
+  <script src="/static/motion.js" defer></script>
+  <script src="/static/craft.js" defer></script>
 </head>
 <body data-view="start">
   <div class="app-shell">
@@ -41,10 +43,12 @@
 
     <main class="main-content" id="main-content">
       <section class="welcome-view" id="welcome-view" data-component="welcome" aria-labelledby="welcome-title">
+        <canvas class="ambient-field" data-field aria-hidden="true"></canvas>
         <div class="welcome-center">
+          <p class="welcome-kicker"><span class="kicker-dot" aria-hidden="true"></span> Brief <i aria-hidden="true">→</i> three directions <i aria-hidden="true">→</i> a working prototype</p>
           <h1 id="welcome-title">What do you want to <em>make?</em></h1>
           <p class="welcome-deck">Describe it. You get three directions, pick one, then keep shaping it.</p>
-          <form class="brief-form" id="create-project-form">
+          <form class="brief-form" id="create-project-form" data-spot>
             <p class="setup-banner" id="setup-banner" hidden>No provider is set up yet. <button type="button" class="button-text" id="setup-open-settings">Open Provider settings</button></p>
             <label class="sr-only" for="project-brief">Creative brief</label>
             <textarea id="project-brief" class="grow" name="brief" required maxlength="5000" rows="4" placeholder="Describe the experience, the people it serves, and anything it should make possible."></textarea>
@@ -58,7 +62,7 @@
                 <input id="initial-assets" type="file" accept=".png,.jpg,.jpeg,.webp,.mp4,.webm,.glb,image/png,image/jpeg,image/webp,video/mp4,video/webm,model/gltf-binary" multiple>
               </label>
               <button class="chip-upload enhance-trigger" type="button" id="enhance-brief">✦ Enhance</button>
-              <button class="button-primary" type="submit"><span>Generate three directions</span><b aria-hidden="true">↗</b></button>
+              <button class="button-primary" type="submit" data-magnetic><span>Generate three directions</span><b aria-hidden="true">↗</b></button>
             </div>
             <details class="more-options">
               <summary>Options</summary>
@@ -141,7 +145,7 @@
             </details>
             <span class="canvas-spacer"></span>
             <div class="canvas-actions" id="canvas-actions" hidden>
-              <div class="source-tabs" role="tablist" aria-label="Prototype view">
+              <div class="source-tabs" role="tablist" aria-label="Prototype view" data-segmented>
                 <button class="source-tab active" id="preview-tab" role="tab" aria-selected="true" aria-controls="preview-panel" type="button">Preview</button>
                 <button class="source-tab" id="source-tab" role="tab" aria-selected="false" aria-controls="source-panel" type="button">Source</button>
                 <button class="source-tab" id="board-tab" role="tab" aria-selected="false" aria-controls="board-panel" type="button">Board</button>
@@ -155,9 +159,14 @@
               <button class="source-tab focus-button" id="focus-button" type="button" aria-pressed="false" title="Focus on the preview (F)">Focus</button>
               <button class="source-tab fullscreen-button" id="fullscreen-button" type="button">Fullscreen</button>
               <button class="source-tab" id="open-details" type="button">Details</button>
-              <button class="source-tab" id="export-skill" type="button">Export skill</button>
-              <button class="source-tab" id="export-project" type="button">Export project</button>
-              <a class="button-export" id="export-link" href="#" download>Export HTML <span aria-hidden="true">↓</span></a>
+              <details class="menu export-menu" id="export-menu">
+                <summary class="button-export">Export <span aria-hidden="true">↓</span></summary>
+                <div class="menu-panel export-panel" aria-label="Export this version">
+                  <a class="export-item" id="export-link" href="#" download><b>HTML file</b><small>The page as one standalone file</small></a>
+                  <button class="export-item" id="export-skill" type="button"><b>Skill bundle</b><small>The look and build, reusable by an agent</small></button>
+                  <button class="export-item" id="export-project" type="button"><b>Project handoff</b><small>A zip for developers and coding agents</small></button>
+                </div>
+              </details>
             </div>
           </div>
           <div class="canvas-meta" id="canvas-meta" hidden>
@@ -192,7 +201,7 @@
             <aside class="tool-panel" id="tool-panel" aria-label="Tools">
               <div class="panel-handle" id="panel-handle" role="separator" aria-label="Resize the tool panel" aria-orientation="vertical"></div>
               <div class="panel-head">
-                <div class="panel-tabs" role="tablist" aria-label="Tools">
+                <div class="panel-tabs" role="tablist" aria-label="Tools" data-segmented>
                   <button type="button" class="panel-tab active" id="panel-tab-edit" role="tab" aria-selected="true" aria-controls="panel-edit" data-tab="edit" title="Edit"><b aria-hidden="true">E</b><span>Edit</span></button>
                   <button type="button" class="panel-tab" id="panel-tab-report" role="tab" aria-selected="false" aria-controls="panel-report" data-tab="report" title="Report"><b aria-hidden="true">R</b><span>Report</span></button>
                   <button type="button" class="panel-tab" id="panel-tab-colors" role="tab" aria-selected="false" aria-controls="panel-colors" data-tab="colors" title="Colors"><b aria-hidden="true">C</b><span>Colors</span></button>
@@ -216,6 +225,7 @@
                     </form>
                     <button class="button-text enhance-trigger" type="button" id="enhance-edit">✦ Enhance this edit</button>
                     <label class="refine-eye" id="refine-eye"><input type="checkbox" id="refine-screenshot" checked><span>Show the model this screen</span><small id="refine-eye-note">A screenshot of the current version, plus close-ups of parts you picked, goes with the edit.</small></label>
+                    <section class="craft-moves" id="craft-moves" data-component="craft-moves" aria-labelledby="craft-moves-title"></section>
                   </section>
                 </div>
                 <div class="panel-page theme-page" id="panel-colors" role="tabpanel" aria-labelledby="panel-tab-colors" hidden></div>
@@ -469,6 +479,7 @@
       <span class="activity-elapsed" id="activity-elapsed" hidden></span>
       <ol class="build-steps" id="build-steps" aria-label="Build steps" hidden></ol>
       <div class="build-meter" id="build-meter" hidden>
+        <span class="rate-meter" id="rate-meter" aria-hidden="true"></span>
         <div class="build-bar" role="progressbar" id="build-bar" aria-label="Output token budget used" aria-valuemin="0" aria-valuemax="100"><span id="build-bar-fill"></span></div>
         <p class="build-stats" id="build-stats"></p>
       </div>
