@@ -1158,7 +1158,7 @@ input:not([type="file"]):not([type="checkbox"]):focus, textarea:focus, select:fo
   mask-image: linear-gradient(to bottom, #000 45%, transparent 96%);
 }
 .welcome-center { position: relative; }
-.welcome-center > * { animation: rise .9s var(--ease-out) both; }
+.welcome-center > * { animation: rise .9s var(--ease-out) backwards; }
 .welcome-center > :nth-child(2) { animation-delay: .07s; }
 .welcome-center > :nth-child(3) { animation-delay: .14s; }
 .welcome-center > :nth-child(4) { animation-delay: .22s; }
@@ -1216,7 +1216,7 @@ input:not([type="file"]):not([type="checkbox"]):focus, textarea:focus, select:fo
 
 /* Views enter */
 body[data-view="pick"] .directions-section, body[data-view="pick"] .project-head, body[data-view="shape"] .prototype-section {
-  animation: view-in .6s var(--ease-out) both;
+  animation: view-in .6s var(--ease-out) backwards;
 }
 @keyframes view-in { from { opacity: 0; translate: 0 10px; } to { opacity: 1; translate: 0 0; } }
 
@@ -1319,7 +1319,7 @@ body[data-view="shape"] .tool-panel { border-radius: var(--radius); box-shadow: 
 }
 .craft-trigger:hover, .craft-trigger[aria-selected="true"] { color: var(--ink); }
 .craft-list { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
-.craft-list li { animation: rise .5s var(--ease-out) both; }
+.craft-list li { animation: rise .5s var(--ease-out) backwards; }
 .craft-list li:nth-child(2) { animation-delay: .03s; }
 .craft-list li:nth-child(3) { animation-delay: .06s; }
 .craft-list li:nth-child(4) { animation-delay: .09s; }
@@ -1347,7 +1347,7 @@ body[data-view="shape"] .tool-panel { border-radius: var(--radius); box-shadow: 
 .activity-panel {
   border-radius: 18px; border-top-width: 1px; background: color-mix(in srgb, var(--paper-bright) 86%, transparent);
   box-shadow: var(--shadow-2), var(--hi); backdrop-filter: blur(18px) saturate(1.1); -webkit-backdrop-filter: blur(18px) saturate(1.1);
-  animation: dock-in .5s var(--ease-out) both;
+  animation: dock-in .5s var(--ease-out) backwards;
 }
 .activity-panel, .activity-panel[class*="is-"] { --state: var(--orange); border-top-color: var(--line); }
 .activity-panel.is-failed, .activity-panel.is-interrupted, .activity-panel.is-queued, .activity-panel.is-reconnecting { --state: var(--orange-dark); }
@@ -1393,7 +1393,7 @@ body[data-view="shape"] .tool-panel { border-radius: var(--radius); box-shadow: 
   opacity: min(1, calc(var(--peak, 0) * 20)); transition: left .6s var(--ease-out);
 }
 .build-code { border-radius: 10px; }
-.toast { border-radius: 14px; box-shadow: var(--shadow-2), var(--hi); animation: dock-in .4s var(--ease-out) both; }
+.toast { border-radius: 14px; box-shadow: var(--shadow-2), var(--hi); animation: dock-in .4s var(--ease-out) backwards; }
 .focus-bar { border-radius: 18px; box-shadow: var(--shadow-2), var(--hi); backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px); }
 
 /* Dialogs */
@@ -1410,6 +1410,10 @@ body[data-view="shape"] .tool-panel { border-radius: var(--radius); box-shadow: 
 .board-phases li { border-radius: 999px; font-family: var(--mono); font-size: 10px; }
 
 @media (max-width: 820px) {
+  .export-menu > .menu-panel {
+    position: fixed; z-index: 60; top: auto; right: 12px; bottom: calc(12px + env(safe-area-inset-bottom, 0px)); left: 12px;
+    width: auto; transform-origin: bottom center;
+  }
   .welcome-center h1 { font-size: clamp(40px, 11vw, 60px); }
   .brief-form textarea#project-brief { font-size: 17px; }
   .direction-card h3 { font-size: 24px; }
