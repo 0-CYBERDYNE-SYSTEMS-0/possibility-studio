@@ -889,14 +889,14 @@ async def _generate_directions(root: Path, config, request_data: dict, operation
         "vocabulary, its best existing work, and the cliches to escape? What would make an expert in this "
         "niche stop and stare?\n"
         "Then create exactly three materially different directions for a browser experience. Make them "
-        "differ on real axes, such as art direction, interaction model, narrative, and rendering technique, "
-        "not just color. Aim for the most ambitious, exceptional result that can still be built well in one "
-        "standalone HTML file with inline CSS and JavaScript and no network: Three.js WebGL with custom "
-        "shaders and post-processing, Canvas 2D generative drawing, SVG filters and morphing, CSS 3D "
-        "transforms, scroll-driven and pointer-driven motion, physics, and the Web Audio API are all available. "
-        "Give each direction one named signature move, plus the 2 to 5 techniques it relies on. Make "
-        "motion part of each direction's identity: say how it enters, how it answers pointer, touch, "
-        "scroll or keys, and what it does at rest.\n"
+        "differ on real axes, such as what the page is (its structure), art direction, interaction model, "
+        "narrative, and rendering technique, not just color. Aim for an exceptional result that can still be "
+        "built well in one standalone HTML file with inline CSS and JavaScript and no network. These tools "
+        "are available, to use only when the brief earns them and never as defaults: Three.js WebGL with "
+        "custom shaders and post-processing, Canvas 2D generative drawing, SVG filters and morphing, CSS 3D "
+        "transforms, scroll-driven and pointer-driven motion, physics, and the Web Audio API. "
+        "Give each direction one named signature move, plus the 2 to 5 techniques it relies on. Each "
+        "direction decides how much motion its subject calls for, including none.\n"
         "Treat a reference as visual evidence only; do not claim it specifies behavior. Keep the stated intent.\n"
         "Palette: 4 to 6 colors as #rrggbb, ordered background, surface, text, then accents. Name each color "
         "after something in this project's own world, never with generic role words. Type: a display and a "
@@ -1143,15 +1143,26 @@ def _style_guidance(direction: dict) -> str:
 
 
 CRAFT_STANDARD = (
-    "Craft standard for this first build: finish the motion this direction calls for, and add none it "
-    "does not. Choreograph the entrance: stagger related elements by 40 to 90 ms, run each over 400 to "
-    "900 ms on a strong ease-out such as cubic-bezier(0.22, 1, 0.36, 1), and keep exits shorter with an "
-    "ease-in. Give every interactive element distinct hover, focus-visible, active and disabled states, "
-    "and return on the same curve when the pointer leaves or the user releases. When something moves, "
-    "move more than one layer at different speeds. Keep changing numbers in fixed-width tabular numerals. "
-    "Pause every loop while it is off-screen or the tab is hidden, and cap canvas devicePixelRatio at 2. "
-    "Under prefers-reduced-motion, show the finished state with no movement, still complete and "
-    "deliberate. A quiet direction stays quiet.\n"
+    "Taste standard for this first build. Notice, then decide.\n"
+    "First decide in one sentence what the page does for the visitor. Pick devices after that. One "
+    "signature move carries the identity. More of the same device is not a second move, and two strong "
+    "moves fight. Decide the amount of motion from the subject and the brief. It can be none. A page "
+    "with one motion peak reads stronger than three. Motion the brief or the user asks for gets full care.\n"
+    "One dominant element per view. Hierarchy must survive a squint. Use at most two type families, real "
+    "scale contrast, a measure of 45 to 75 characters, and text-wrap: balance on headings. Justify the "
+    "type from the subject. Take color from the subject's world, with one accent that has one job. Avoid "
+    "pure black text on pure white, and avoid the default palette for the category unless the brief asks "
+    "for it. Leave more space above a heading than below it. Group by proximity before adding borders or cards.\n"
+    "Notice and avoid generic tells unless the brief earns them: identical icon cards, three equal "
+    "columns, nested cards, an eyebrow label above every heading, gradient text, glass as decoration, "
+    "fake dashboards, invented statistics. Swap test: if another project's name could replace this one "
+    "and nothing breaks, the page is generic. Make it specific. Write real, specific copy with no "
+    "invented numbers and no hype words such as revolutionize, supercharge, seamless, cutting-edge, "
+    "unlock, empower, leverage, streamline, robust, elevate, journey, delve or world-class.\n"
+    "Finish: give every interactive element distinct hover, focus-visible, active and disabled states. "
+    "Keep changing numbers in tabular numerals. Pause every loop while it is off-screen or the tab is "
+    "hidden. Cap canvas devicePixelRatio at 2. Under prefers-reduced-motion, show a finished state with "
+    "fewer and gentler movements, keeping the meaning.\n"
 )
 
 
@@ -1228,7 +1239,10 @@ async def _generate_artifact(
     if mode == "refine":
         request_text += (
             "Refine the existing source. Preserve everything not affected by the instruction and keep "
-            "the selected direction recognizable.\nInstruction: " + instruction + "\n"
+            "the selected direction recognizable. Follow the user's instruction exactly in scope. When it asks "
+            "for motion or a look, give it full craft. When a change is weak, prefer cutting or enlarging the "
+            "dominant element over adding more. Write any new text as real, specific copy with no invented "
+            "numbers and no hype words.\nInstruction: " + instruction + "\n"
         )
         if targets:
             request_text += (
