@@ -11,8 +11,6 @@
   <script src="/static/board.js" defer></script>
   <script src="/static/picker.js" defer></script>
   <script src="/static/app.js" defer></script>
-  <script src="/static/motion.js" defer></script>
-  <script src="/static/craft.js" defer></script>
 </head>
 <body data-view="start">
   <div class="app-shell">
@@ -44,12 +42,10 @@
 
     <main class="main-content" id="main-content">
       <section class="welcome-view" id="welcome-view" data-component="welcome" aria-labelledby="welcome-title">
-        <canvas class="ambient-field" data-field aria-hidden="true"></canvas>
         <div class="welcome-center">
-          <p class="welcome-kicker"><span class="kicker-dot" aria-hidden="true"></span> Brief <i aria-hidden="true">→</i> three directions <i aria-hidden="true">→</i> a working prototype</p>
           <h1 id="welcome-title">What do you want to <em>make?</em></h1>
           <p class="welcome-deck">Describe it. You get three directions, pick one, then keep shaping it.</p>
-          <form class="brief-form" id="create-project-form" data-spot>
+          <form class="brief-form" id="create-project-form">
             <p class="setup-banner" id="setup-banner" hidden>No provider is set up yet. <button type="button" class="button-text" id="setup-open-settings">Open Provider settings</button></p>
             <label class="sr-only" for="project-brief">Creative brief</label>
             <textarea id="project-brief" class="grow" name="brief" required maxlength="5000" rows="4" placeholder="Describe the experience, the people it serves, and anything it should make possible."></textarea>
@@ -63,7 +59,7 @@
                 <input id="initial-assets" type="file" accept=".png,.jpg,.jpeg,.webp,.mp4,.webm,.glb,image/png,image/jpeg,image/webp,video/mp4,video/webm,model/gltf-binary" multiple>
               </label>
               <button class="chip-upload enhance-trigger" type="button" id="enhance-brief">✦ Enhance</button>
-              <button class="button-primary" type="submit" data-magnetic><span>Generate three directions</span><b aria-hidden="true">↗</b></button>
+              <button class="button-primary" type="submit"><span>Generate three directions</span><b aria-hidden="true">↗</b></button>
             </div>
             <details class="more-options">
               <summary>Options</summary>
@@ -146,7 +142,7 @@
             </details>
             <span class="canvas-spacer"></span>
             <div class="canvas-actions" id="canvas-actions" hidden>
-              <div class="source-tabs" role="tablist" aria-label="Prototype view" data-segmented>
+              <div class="source-tabs" role="tablist" aria-label="Prototype view">
                 <button class="source-tab active" id="preview-tab" role="tab" aria-selected="true" aria-controls="preview-panel" type="button">Preview</button>
                 <button class="source-tab" id="source-tab" role="tab" aria-selected="false" aria-controls="source-panel" type="button">Source</button>
                 <button class="source-tab" id="board-tab" role="tab" aria-selected="false" aria-controls="board-panel" type="button">Board</button>
@@ -202,7 +198,7 @@
             <aside class="tool-panel" id="tool-panel" aria-label="Tools">
               <div class="panel-handle" id="panel-handle" role="separator" aria-label="Resize the tool panel" aria-orientation="vertical"></div>
               <div class="panel-head">
-                <div class="panel-tabs" role="tablist" aria-label="Tools" data-segmented>
+                <div class="panel-tabs" role="tablist" aria-label="Tools">
                   <button type="button" class="panel-tab active" id="panel-tab-edit" role="tab" aria-selected="true" aria-controls="panel-edit" data-tab="edit" title="Edit"><b aria-hidden="true">E</b><span>Edit</span></button>
                   <button type="button" class="panel-tab" id="panel-tab-report" role="tab" aria-selected="false" aria-controls="panel-report" data-tab="report" title="Report"><b aria-hidden="true">R</b><span>Report</span></button>
                   <button type="button" class="panel-tab" id="panel-tab-colors" role="tab" aria-selected="false" aria-controls="panel-colors" data-tab="colors" title="Colors"><b aria-hidden="true">C</b><span>Colors</span></button>
@@ -226,7 +222,6 @@
                     </form>
                     <button class="button-text enhance-trigger" type="button" id="enhance-edit">✦ Enhance this edit</button>
                     <label class="refine-eye" id="refine-eye"><input type="checkbox" id="refine-screenshot" checked><span>Show the model this screen</span><small id="refine-eye-note">A screenshot of the current version, plus close-ups of parts you picked, goes with the edit.</small></label>
-                    <section class="craft-moves" id="craft-moves" data-component="craft-moves" aria-labelledby="craft-moves-title"></section>
                   </section>
                 </div>
                 <div class="panel-page theme-page" id="panel-colors" role="tabpanel" aria-labelledby="panel-tab-colors" hidden></div>
@@ -281,8 +276,11 @@
         <label class="field-label" for="provider-url">Chat completions URL</label>
         <input id="provider-url" type="url" required placeholder="https://…/v1/chat/completions" autocomplete="url">
         <label class="field-label" for="provider-model">Model</label>
-        <input id="provider-model" list="provider-model-list" maxlength="200" autocomplete="off" spellcheck="false" placeholder="Search models or type a model ID">
-        <datalist id="provider-model-list"></datalist>
+        <div class="combo">
+          <input id="provider-model" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="provider-model-options" maxlength="200" autocomplete="off" spellcheck="false" placeholder="Search models or type a model ID">
+          <button type="button" class="combo-toggle" tabindex="-1" aria-label="Show models"><span aria-hidden="true">▾</span></button>
+          <ul class="combo-list" id="provider-model-options" role="listbox" aria-label="Models" hidden></ul>
+        </div>
         <p class="field-hint" id="provider-model-hint" aria-live="polite"></p>
         <label class="field-label" for="provider-key">API key <span id="key-state">Not configured</span></label>
         <input id="provider-key" type="password" maxlength="4096" autocomplete="new-password" placeholder="Leave blank to keep the saved key">
@@ -306,7 +304,11 @@
         <label class="checkbox-line"><input id="review-enabled" type="checkbox"><span><b>Review every new version</b><small>An independent model looks at screenshots and grades them against the success criteria. Needs image input.</small></span></label>
         <label class="checkbox-line"><input id="auto-improve" type="checkbox"><span><b>Improve once when a review fails</b><small>Runs one improve edit automatically. It costs about as much as one edit.</small></span></label>
         <label class="field-label" for="review-model">Review model <span>Optional</span></label>
-        <input id="review-model" list="provider-model-list" maxlength="200" autocomplete="off" spellcheck="false" placeholder="Same as the main model">
+        <div class="combo">
+          <input id="review-model" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="review-model-options" maxlength="200" autocomplete="off" spellcheck="false" placeholder="Same as the main model">
+          <button type="button" class="combo-toggle" tabindex="-1" aria-label="Show models for review"><span aria-hidden="true">▾</span></button>
+          <ul class="combo-list" id="review-model-options" role="listbox" aria-label="Models" hidden></ul>
+        </div>
         <p class="field-hint">A different model that accepts images judges more independently.</p>
         <p class="settings-warning" id="settings-warning" role="status"></p>
         <p class="settings-error" id="settings-error" role="alert" hidden></p>
@@ -481,7 +483,6 @@
       <span class="activity-elapsed" id="activity-elapsed" hidden></span>
       <ol class="build-steps" id="build-steps" aria-label="Build steps" hidden></ol>
       <div class="build-meter" id="build-meter" hidden>
-        <span class="rate-meter" id="rate-meter" aria-hidden="true"></span>
         <div class="build-bar" role="progressbar" id="build-bar" aria-label="Output token budget used" aria-valuemin="0" aria-valuemax="100"><span id="build-bar-fill"></span></div>
         <p class="build-stats" id="build-stats"></p>
       </div>

@@ -5,6 +5,8 @@
   const state = {
     settings: { ready: false, key_configured: false },
     providerModels: [],
+    modelItems: [],
+    combos: [],
     targets: [],
     suggestToken: 0,
     project: null,
@@ -297,13 +299,6 @@
     if (!progress) return;
     const percent = Math.min(100, Math.round((progress.tokens / progress.max_tokens) * 100));
     $("#build-bar-fill").style.width = percent + "%";
-    $("#build-bar-fill").style.setProperty("--pct", String(Math.max(percent, 1)));
-    const rateMeter = $("#rate-meter");
-    const level = Math.min(1, (progress.rate || 0) / 150);
-    const peak = Math.max(level, (Number(rateMeter.dataset.peak) || 0) * 0.92);
-    rateMeter.dataset.peak = String(peak);
-    rateMeter.style.setProperty("--level", level.toFixed(3));
-    rateMeter.style.setProperty("--peak", peak.toFixed(3));
     $("#build-bar").setAttribute("aria-valuenow", String(percent));
     $("#build-bar").classList.toggle("is-warn", percent >= 85);
     const number = (value) => value.toLocaleString("en-US");
@@ -545,24 +540,14 @@
       nav.append(empty);
       return;
     }
-    projects.slice(0, 6).forEach((project, index) => {
+    for (const project of projects.slice(0, 6)) {
       const recent = makeButton("project-list-item", "", () => openProject(project.id));
-      recent.dataset.spot = "";
-      recent.dataset.reveal = "";
-      const recentIndex = document.createElement("span");
-      recentIndex.className = "recent-index";
-      recentIndex.textContent = String(index + 1).padStart(2, "0");
       const recentName = document.createElement("span");
       recentName.className = "project-name";
       recentName.textContent = project.title;
-      const recentMeta = document.createElement("span");
-      recentMeta.className = "recent-meta";
-      const directions = project.alternative_count || 0;
-      recentMeta.textContent = directions + (directions === 1 ? " direction" : " directions")
-        + " · " + relativeTime(project.updated_at);
-      recent.append(recentIndex, recentName, recentMeta);
+      recent.append(recentName);
       $("#recent-list").append(recent);
-    });
+    }
     for (const project of projects) {
       const button = document.createElement("button");
       button.type = "button";
@@ -607,13 +592,6 @@
   function directionCard(direction, operationId) {
     const card = document.createElement("article");
     card.className = "direction-card";
-    card.dataset.spot = "";
-    card.dataset.reveal = "";
-    if (Array.isArray(direction.palette) && direction.palette.length) {
-      const hexes = direction.palette.map((item) => item.hex);
-      card.style.setProperty("--card-spectrum", "linear-gradient(90deg, " + hexes.join(", ") + ")");
-      card.style.setProperty("--card-glow", hexes[Math.min(3, hexes.length - 1)]);
-    }
     const axis = document.createElement("span");
     axis.className = "card-axis";
     axis.textContent = direction.axis;
@@ -1574,7 +1552,6 @@
         const button = document.createElement("button");
         button.type = "button";
         button.className = "next-step";
-        button.dataset.spot = "";
         button.disabled = state.busy;
         const kind = document.createElement("span");
         kind.className = "next-step-kind";
@@ -1693,16 +1670,163 @@
 
   function fillModelList() {
     const preset = presetById($("#provider-preset").value);
-    const listed = new Map((preset ? preset.models : []).map((id) => [id, ""]));
-    for (const model of state.providerModels) {
-      if (!listed.get(model.id)) listed.set(model.id, model.name);
+    const suggested = preset ? preset.models : [];
+    const names = new Map(state.providerModels.map((model) => [model.id, model.name || ""]));
+    const rest = state.providerModels
+      .filter((model) => !suggested.includes(model.id))
+      .map((model) => ({
+        value: model.id,
+        label: model.name || model.id,
+        group: model.id.includes("/") ? model.id.split("/")[0] : "Models",
+      }))
+      .sort((a, b) => a.group.localeCompare(b.group) || a.label.localeCompare(b.label));
+    state.modelItems = [
+      ...suggested.map((id) => ({ value: id, label: names.get(id) || id, group: "Suggested" })),
+      ...rest,
+    ];
+    state.combos.forEach((combo) => combo.refresh());
+  }
+
+  function setupCombo(input) {
+    const box = input.closest(".combo");
+    const list = box.querySelector(".combo-list");
+    const LIMIT = 200;
+    let shown = [];
+    let active = -1;
+    let typed = false;
+
+    function render() {
+      const terms = typed ? input.value.trim().toLowerCase().split(/\s+/).filter(Boolean) : [];
+      const all = state.modelItems;
+      const matches = all.filter((item) => {
+        const text = (item.value + " " + item.label).toLowerCase();
+        return terms.every((term) => text.includes(term));
+      });
+      shown = matches.slice(0, LIMIT);
+      const rows = [];
+      let group = null;
+      shown.forEach((item, index) => {
+        if (item.group !== group) {
+          group = item.group;
+          const head = document.createElement("li");
+          head.className = "combo-group";
+          head.setAttribute("role", "presentation");
+          head.textContent = group;
+          rows.push(head);
+        }
+        const option = document.createElement("li");
+        option.id = list.id + "-" + index;
+        option.className = "combo-option";
+        option.setAttribute("role", "option");
+        option.setAttribute("aria-selected", String(index === active));
+        option.dataset.index = String(index);
+        option.classList.toggle("is-current", item.value === input.value.trim());
+        const name = document.createElement("b");
+        name.textContent = item.label;
+        option.append(name);
+        if (item.label !== item.value) {
+          const id = document.createElement("small");
+          id.textContent = item.value;
+          option.append(id);
+        }
+        rows.push(option);
+      });
+      const note = document.createElement("li");
+      note.className = "combo-note";
+      note.setAttribute("role", "presentation");
+      const value = input.value.trim();
+      if (!all.length) note.textContent = "No list from this provider. Type a model ID.";
+      else if (!matches.length) note.textContent = "No match. Press Enter to use \u201c" + value + "\u201d.";
+      else if (matches.length > LIMIT) note.textContent = (matches.length - LIMIT) + " more. Keep typing to narrow the list.";
+      else note.textContent = matches.length + (matches.length === 1 ? " model" : " models");
+      rows.push(note);
+      list.replaceChildren(...rows);
     }
-    $("#provider-model-list").replaceChildren(...[...listed].map(([id, name]) => {
-      const option = document.createElement("option");
-      option.value = id;
-      if (name) option.label = name;
-      return option;
-    }));
+
+    function setActive(index) {
+      active = index;
+      for (const option of list.querySelectorAll(".combo-option")) {
+        option.setAttribute("aria-selected", String(Number(option.dataset.index) === index));
+      }
+      const current = list.querySelector("#" + CSS.escape(list.id + "-" + index));
+      if (current) {
+        input.setAttribute("aria-activedescendant", current.id);
+        current.scrollIntoView({ block: "nearest" });
+      } else {
+        input.removeAttribute("aria-activedescendant");
+      }
+    }
+
+    function place() {
+      const dialog = box.closest("dialog");
+      if (!dialog || matchMedia("(max-width: 560px)").matches) return box.classList.remove("is-up");
+      const field = input.getBoundingClientRect();
+      const frame = dialog.getBoundingClientRect();
+      const below = frame.bottom - field.bottom;
+      box.classList.toggle("is-up", below < 260 && field.top - frame.top > below);
+    }
+
+    function open(fromTyping) {
+      typed = fromTyping;
+      active = -1;
+      render();
+      list.hidden = false;
+      input.setAttribute("aria-expanded", "true");
+      place();
+      const current = fromTyping ? 0 : shown.findIndex((item) => item.value === input.value.trim());
+      if (current >= 0 && shown.length) setActive(current);
+    }
+
+    function close() {
+      list.hidden = true;
+      input.setAttribute("aria-expanded", "false");
+      input.removeAttribute("aria-activedescendant");
+      active = -1;
+    }
+
+    function choose(index) {
+      const item = shown[index];
+      if (!item) return;
+      input.value = item.value;
+      close();
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+
+    input.addEventListener("input", () => open(true));
+    input.addEventListener("click", () => (list.hidden ? open(false) : close()));
+    input.addEventListener("blur", close);
+    input.addEventListener("keydown", (event) => {
+      const isOpen = !list.hidden;
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault();
+        if (!isOpen) return open(false);
+        if (!shown.length) return;
+        const step = event.key === "ArrowDown" ? 1 : -1;
+        setActive(Math.min(shown.length - 1, Math.max(0, active + step)));
+      } else if (event.key === "Enter" && isOpen) {
+        event.preventDefault();
+        if (active >= 0) choose(active);
+        else close();
+      } else if (event.key === "Escape" && isOpen) {
+        event.preventDefault();
+        event.stopPropagation();
+        close();
+      }
+    });
+    list.addEventListener("mousedown", (event) => event.preventDefault());
+    list.addEventListener("click", (event) => {
+      const option = event.target.closest(".combo-option");
+      if (option) choose(Number(option.dataset.index));
+    });
+    box.querySelector(".combo-toggle").addEventListener("click", () => {
+      if (list.hidden) {
+        input.focus();
+        open(false);
+      } else {
+        close();
+      }
+    });
+    return { refresh() { if (!list.hidden) render(); } };
   }
 
   async function loadProviderModels() {
@@ -1841,6 +1965,7 @@
     $("#settings-form").addEventListener("submit", saveSettings);
     $("#provider-preset").addEventListener("change", selectPreset);
     $("#provider-url").addEventListener("change", loadProviderModels);
+    state.combos = [setupCombo($("#provider-model")), setupCombo($("#review-model"))];
     $("#clear-key-button").addEventListener("click", () => {
       if (!state.settings.key_configured) return;
       state.clearKeyNext = true;
@@ -2542,7 +2667,7 @@ const VERDICTS = { ship: "Ready to ship", improve: "Worth improving", broken: "B
       const dark = current() === "dark";
       toggle.setAttribute("aria-pressed", String(dark));
       toggle.textContent = "Theme: " + (dark ? "Dark" : "Light");
-      document.querySelector('meta[name="theme-color"]').content = dark ? "#11100e" : "#f2eee5";
+      document.querySelector('meta[name="theme-color"]').content = dark ? "#1b2130" : "#f2eee5";
     };
     toggle.addEventListener("click", () => {
       const next = current() === "dark" ? "light" : "dark";

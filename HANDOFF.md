@@ -1,6 +1,13 @@
 # HANDOFF — read this first
 
-## Current entry — 2026-11-25, preview-first workspace and color editor done
+## Current entry — 2026-11-26, earlier UI restored, adaptive taste prompts, searchable model field
+
+- The owner rejected `39b9087` (warm near-black theme, `motion.js`, `craft.js` motion buttons) and the fixed motion checklist in `CRAFT_STANDARD`. The slate navy UI from `422667d` is restored, with the later functional fixes kept: the model list, Prism, one Export menu (a sheet on phones) and 320 px fixes.
+- `CRAFT_STANDARD` is now taste judgment (one signature move, motion amount from the subject, swap test, copy rules). The directions prompt no longer forces motion. The review prompt scores motion only when asked for.
+- Settings: the Model and Review model fields are searchable dropdowns (keyboard, grouped, free text allowed). On phones the settings dialog is a bottom sheet with 16 px fields.
+- The prompt changes need a server restart to take effect.
+
+## Earlier entry — 2026-11-25, preview-first workspace and color editor done
 
 ### State
 
