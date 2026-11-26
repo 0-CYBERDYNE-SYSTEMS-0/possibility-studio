@@ -284,7 +284,7 @@ async def _post_stream(
                         on_delta(thought if isinstance(thought, str) else "", reasoning=True)
                         if isinstance(thought, str):
                             reasoning_chars += len(thought)
-                        # Stop a reply that is still reasoning after half the budget: the answer cannot fit.
+                        # Stop a reply that reasons past its limit without starting the answer.
                         if reasoning_limit and not pieces and reasoning_chars // 4 > reasoning_limit:
                             return 200, "", REASONING_LIMIT
                     if choices[0].get("finish_reason"):
@@ -301,6 +301,7 @@ async def _post_stream(
 
 
 REASONING_LIMIT = "reasoning_limit"
+REASONING_CAP = 32000
 SHORT_REASONING = (
     " Reason briefly and start the answer early. The previous attempt used its whole output budget"
     " on reasoning and wrote no answer."
@@ -345,7 +346,7 @@ async def chat_completion(
             "json_schema": {"name": json_schema["name"], "strict": True, "schema": json_schema["schema"]},
         }
     if on_delta:
-        limit = max_tokens // 2
+        limit = min(max_tokens // 2, REASONING_CAP)
         status, content, finish_reason = await _post_stream(config, headers, payload, on_delta, limit)
         if json_schema and status in {400, 404, 422}:
             payload.pop("response_format")

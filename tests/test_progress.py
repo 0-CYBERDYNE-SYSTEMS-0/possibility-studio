@@ -196,3 +196,17 @@ def test_output_limit_with_no_answer_names_reasoning(monkeypatch):
     with pytest.raises(ProviderError) as caught:
         asyncio.run(chat_completion(config(), [{"role": "user", "content": "x"}], max_tokens=10, on_delta=lambda *a, **k: None))
     assert "on reasoning" in str(caught.value) and "Raise the output tokens" not in str(caught.value)
+
+
+def test_reasoning_limit_is_capped_at_32k_tokens(monkeypatch):
+    calls: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        body = sse(*[delta("", reasoning="x" * 4000) for _ in range(33)], delta("late"))
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body)
+
+    patch_client(monkeypatch, handler)
+    with pytest.raises(ProviderError) as caught:
+        asyncio.run(chat_completion(config(), [{"role": "user", "content": "x"}], max_tokens=128000, on_delta=lambda *a, **k: None))
+    assert "about 32000 tokens" in str(caught.value) and len(calls) == 2
