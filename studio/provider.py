@@ -235,9 +235,12 @@ def _completion_parts(payload) -> tuple[object, object]:
         raise ProviderError("The provider response did not contain a chat message.") from exc
 
 
-async def _post_stream(config: ProviderSettings, headers: dict, payload: dict, on_delta) -> tuple[int, object, object]:
+async def _post_stream(
+    config: ProviderSettings, headers: dict, payload: dict, on_delta, reasoning_limit: int | None = None
+) -> tuple[int, object, object]:
     pieces: list[str] = []
     finish_reason = None
+    reasoning_chars = 0
 
     def partial() -> str | None:
         text = "".join(pieces)
@@ -279,6 +282,11 @@ async def _post_stream(config: ProviderSettings, headers: dict, payload: dict, o
                     elif delta.get("reasoning_content") or delta.get("reasoning"):
                         thought = delta.get("reasoning_content") or delta.get("reasoning")
                         on_delta(thought if isinstance(thought, str) else "", reasoning=True)
+                        if isinstance(thought, str):
+                            reasoning_chars += len(thought)
+                        # Stop a reply that is still reasoning after half the budget: the answer cannot fit.
+                        if reasoning_limit and not pieces and reasoning_chars // 4 > reasoning_limit:
+                            return 200, "", REASONING_LIMIT
                     if choices[0].get("finish_reason"):
                         finish_reason = choices[0]["finish_reason"]
     except httpx.TimeoutException as exc:
@@ -290,6 +298,19 @@ async def _post_stream(config: ProviderSettings, headers: dict, payload: dict, o
     except httpx.RequestError as exc:
         raise ProviderError("The provider connection dropped before the reply finished.", partial()) from exc
     return 200, "".join(pieces), finish_reason
+
+
+REASONING_LIMIT = "reasoning_limit"
+SHORT_REASONING = (
+    " Reason briefly and start the answer early. The previous attempt used its whole output budget"
+    " on reasoning and wrote no answer."
+)
+
+
+def _with_short_reasoning(messages: list[dict]) -> list[dict]:
+    if messages and messages[0].get("role") == "system" and isinstance(messages[0].get("content"), str):
+        return [dict(messages[0], content=messages[0]["content"] + SHORT_REASONING), *messages[1:]]
+    return [{"role": "system", "content": SHORT_REASONING.strip()}, *messages]
 
 
 async def chat_completion(
@@ -324,12 +345,26 @@ async def chat_completion(
             "json_schema": {"name": json_schema["name"], "strict": True, "schema": json_schema["schema"]},
         }
     if on_delta:
-        status, content, finish_reason = await _post_stream(config, headers, payload, on_delta)
+        limit = max_tokens // 2
+        status, content, finish_reason = await _post_stream(config, headers, payload, on_delta, limit)
         if json_schema and status in {400, 404, 422}:
             payload.pop("response_format")
-            status, content, finish_reason = await _post_stream(config, headers, payload, on_delta)
+            status, content, finish_reason = await _post_stream(config, headers, payload, on_delta, limit)
+        if finish_reason == REASONING_LIMIT:
+            payload["messages"] = _with_short_reasoning(messages)
+            if config.reasoning_effort and config.reasoning_effort != "low":
+                if "reasoning" in payload:
+                    payload["reasoning"] = {"effort": "low"}
+                else:
+                    payload["reasoning_effort"] = "low"
+            status, content, finish_reason = await _post_stream(config, headers, payload, on_delta, limit)
         if status >= 400:
             raise ProviderError("The provider returned HTTP " + str(status) + ".")
+        if finish_reason == REASONING_LIMIT:
+            raise ProviderError(
+                "The model reasoned for about " + str(limit) + " tokens without starting the answer,"
+                " two times. Choose a lower reasoning effort or another model in Settings."
+            )
     else:
         response = await _post(config, headers, payload)
         if json_schema and response.status_code in {400, 404, 422}:
@@ -344,10 +379,16 @@ async def chat_completion(
         content, finish_reason = _completion_parts(payload)
     if finish_reason == "length":
         partial = content if isinstance(content, str) and content.strip() else None
+        if not partial:
+            raise ProviderError(
+                "The model used its whole output limit (" + str(max_tokens) + " tokens) on reasoning"
+                " and wrote no answer. Choose a lower reasoning effort or another model in Settings."
+            )
+        can_raise = max_tokens == config.code_max_tokens and max_tokens < 128000
         raise ProviderError(
-            "The provider stopped at its output limit (" + str(max_tokens)
-            + " tokens). Raise the output tokens in Settings."
-            + (" The cut-off draft is kept and can be viewed, but it was not saved as a version." if partial else ""),
+            "The provider stopped at its output limit (" + str(max_tokens) + " tokens). "
+            + ("Raise the output tokens in Settings." if can_raise else "Ask for a smaller change.")
+            + " The cut-off draft is kept and can be viewed, but it was not saved as a version.",
             partial,
         )
     if isinstance(content, list):
