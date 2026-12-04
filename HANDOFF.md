@@ -1,0 +1,65 @@
+# HANDOFF — read this first
+
+## Current entry — 2026-12-04, full product audit, adaptive creative pipelines, viewport/zoom/settings polish, CI/CD & `main` merge
+
+- **Restore point:** untouched pre-audit snapshot preserved at `origin/build-board` and annotated tag `restore/pre-audit-2026-12-04` (`d093d8d`). History joined cleanly with `origin/main` while preserving `LICENSE` and README license section.
+- **Full findings & commercialization roadmap:** recorded in `GAPS.md` (all 25 audit findings `G1–G10` and `U1–U15` fixed and verified; remaining paid-product milestones cataloged in Section 4).
+- **Creative pipelines (`4b0e2d4`):** removed hardcoded editorial dogma from `enhance.py`, `CRAFT_STANDARD`, `DIRECTIONS`, and `review.py`; grounded edits with brief, direction, live CSS color tokens, lineage, and narrow screenshots; solved review's static-screenshot vs motion catch-22 and added `criteria_superseded` + empty `improvements` on `ship`; fixed PRNG seed false colors in `theme.py` (`0x5eed1a`/`0xc0ffee`/`0xbeef01`), `_feature_requests` (`"video game"` / negations), `_clean_type`, `artifact.py` prose false positives, and `skills.py` secret-scan false positives.
+- **Backend & Settings (`d7f83f4`):** added mainstream presets (OpenAI, Gemini, DeepSeek, xAI, Groq, Mistral, Together, Ollama, LM Studio), URL auto-normalization, `POST /api/provider-models` (unsaved URL/key + vision badges + refresh), `POST /api/settings/test`, actionable scrubbed 401/402/404/429 errors, `<think>` & `reasoning_details` streaming, `PATCH/DELETE /api/projects/{id}`, `POST /api/operations/{id}/cancel`, SQLite WAL mode, lazy asset inlining, slugged HTML export filenames, and `frame-ancestors 'none'` headers.
+- **Frontend UI/UX (`1d0c95f`):** true Preview Viewport Switcher (`Fill`/`1280`/`768`/`390` + `⇄` portrait/landscape flip) and real non-destructive zoom (`⌘+`/`⌘-`/`⌘0`), Settings dialog overhaul (compact grids, Show/Hide key, token presets, browser readiness, Test connection, combobox above sticky footer), top-layer toast popovers, Study Details rename/delete/active direction, Projects search & version counts, mobile portrait/landscape/320px polish (68.6% usable stage in landscape phone), color picker accessibility & inline theme save, Focus mode two-way sync, and fixed duplicate `#review-model` ID.
+- **Verification & CI:** `175/175` offline pytest (`tests/test_audit_fixes.py` added), `22/22` live Playwright checks, `ruff check studio tests` clean, `node --check` clean, and `.github/workflows/ci.yml` runs on push/PR to `main`.
+- **Server note:** restart your local port `8310` server (after verifying no operations are queued/running) to load the updated backend and static files.
+
+## Earlier entry — 2026-11-26, earlier UI restored, adaptive taste prompts, searchable model field
+
+- The owner rejected `39b9087` (warm near-black theme, `motion.js`, `craft.js` motion buttons) and the fixed motion checklist in `CRAFT_STANDARD`. The slate navy UI from `422667d` is restored, with the later functional fixes kept: the model list, Prism, one Export menu (a sheet on phones) and 320 px fixes.
+- `CRAFT_STANDARD` is now taste judgment (one signature move, motion amount from the subject, swap test, copy rules). The directions prompt no longer forces motion. The review prompt scores motion only when asked for.
+- Settings: the Model and Review model fields are searchable dropdowns (keyboard, grouped, free text allowed). On phones the settings dialog is a bottom sheet with 16 px fields.
+- The prompt changes need a server restart to take effect.
+
+## Earlier entry — 2026-11-25, preview-first workspace and color editor done
+
+### State
+
+- Branch `build-board` is 20 commits ahead of local `main` (`6987324`, the standalone import). Latest commit: `5a5083d`.
+- `origin/main` (`89b719d`, "Initial release") has no common history with local `main`. Do not force-push. Keep the remote LICENSE when you join the two histories (see CLAUDE.md).
+- Tests: 147 passed (`.venv/bin/python -m pytest -q`).
+
+### Recent work
+
+- `d335a21`: dropdown menus stay inside the screen. `placeMenu()` in `app.js` moves each `.menu-panel` with `translate` and sets `max-height`. The menu audit passed at 7 widths, 320 to 1440 px.
+- `bc55872`: preview-first workspace.
+  - Desktop: tools in `aside#tool-panel`. The panel resizes (300 px to 50vw) and folds to a 48 px strip.
+  - Phone: the panel is a bottom sheet with three heights (peek, half, full).
+  - Focus mode (F key, Esc to exit) shows only the preview and a one-line edit bar.
+  - The panel width, fold state and sheet height are kept in localStorage.
+- `bc55872`: color editor.
+  - `studio/theme.py`: `GET/POST /api/revisions/{id}/theme`. Saving makes a child version through a `theme` operation, with no model call and no review.
+  - `studio/static/picker.js`: the color picker and the Colors tab.
+  - The preview shows unsaved colors live through a `possibility-studio-theme` postMessage.
+  - Direction-card swatches open the same picker. An edited palette goes to `/alternatives` as `palette`.
+- `422667d` (not made in this session):
+  - Review criteria merge with the current saved list. They no longer overwrite it.
+  - Theme literals are read only from CSS values and script numbers.
+  - All color edits apply in one pass.
+  - The handoff zip runs a secret scan on its plain files.
+- `39b9087` to `5a5083d` (not made in this session):
+  - `39b9087`: `motion.js` (start-screen shader field, card spotlight, sliding tab indicators) and `craft.js` (30 motion moves in the Edit tab). One Export menu.
+  - `d9ac85f`: first builds get `CRAFT_STANDARD` (motion and interaction states). Edits do not.
+  - `ce0ed2f`, `360b93c`, `3a5dea3`: small-screen fixes for 320 px and up. Export opens as a sheet on phones.
+  - `5a5083d`: Settings lists each provider's models from its `/models` route. The Source view uses vendored Prism 1.30.0.
+
+### Server
+
+- Run: `.venv/bin/python -m uvicorn studio.app:app --host 127.0.0.1 --port 8310`
+- Tailnet URL: https://scrims-mac-mini-m2.taild6023a.ts.net:8310 (`:8448` also proxies to 8310).
+- On 2026-11-25 a server ran on 127.0.0.1:8310. An agent session stopped its own background server two times when memory was low. Start the server in your own terminal so that the session cannot stop it.
+- Before a restart, check that nothing runs: `select count(*) from operations where status in ('queued','running')`.
+
+### Open items (each needs approval)
+
+- A10: merge `build-board` into `main`, then join it with `origin/main`.
+- A11: delete `.playwright-mcp/`. It is in `.gitignore`.
+- A12: a test loop for exported skills.
+- Delete the test project "Studio test · directions prompt". The agent made this project. All other projects in `.studio-data/` are user data.
+- Not live-tested: Apply in focus mode.

@@ -17,6 +17,8 @@ from studio import app as app_module
 from studio.app import create_app
 from studio.provider import ProviderError, ProviderSettings, chat_completion
 from studio.assets import render_assets, validate_asset
+from studio import progress
+from studio import provider as provider_module
 from studio.checks import _format_overflow_error
 from studio.store import connect, json_dump, now
 
@@ -62,6 +64,9 @@ def client(tmp_path: Path, monkeypatch):
             "repair_attempted": False,
         }
     monkeypatch.setattr(app_module, "browser_check", offline_browser_check)
+    async def offline_capture_views(source, targets):
+        return [], "Playwright is skipped by the offline unit-test fixture"
+    monkeypatch.setattr(app_module, "capture_views", offline_capture_views)
     with TestClient(application, base_url=ORIGIN) as test_client:
         yield test_client
 
@@ -115,6 +120,13 @@ def directions_payload() -> str:
             "benefit": "Many clear ways to begin.",
             "tradeoff": "A dense field takes scanning.",
             "behavior_assumption": "Opening a card is inferred and editable.",
+            "palette": [
+                {"name": "paper", "hex": "#F2EEE5"},
+                {"name": "surface", "hex": "#ffffff"},
+                {"name": "ink", "hex": "#202b29"},
+                {"name": "signal", "hex": "#d9482b"},
+            ],
+            "type": {"display": "Georgia, 'Times New Roman', serif", "body": "ui-sans-serif, system-ui, sans-serif"},
         },
         {
             "id": "margin-index",
@@ -124,6 +136,13 @@ def directions_payload() -> str:
             "benefit": "Details stay easy to compare.",
             "tradeoff": "Strong writing carries more weight.",
             "behavior_assumption": "Expanding an entry is inferred and editable.",
+            "palette": [
+                {"name": "paper", "hex": "#F2EEE5"},
+                {"name": "surface", "hex": "#ffffff"},
+                {"name": "ink", "hex": "#202b29"},
+                {"name": "signal", "hex": "#d9482b"},
+            ],
+            "type": {"display": "Georgia, 'Times New Roman', serif", "body": "ui-sans-serif, system-ui, sans-serif"},
         },
         {
             "id": "signal-ledger",
@@ -133,6 +152,13 @@ def directions_payload() -> str:
             "benefit": "The overview stays focused.",
             "tradeoff": "Visitors open items to see their character.",
             "behavior_assumption": "Opening a note is inferred and editable.",
+            "palette": [
+                {"name": "paper", "hex": "#F2EEE5"},
+                {"name": "surface", "hex": "#ffffff"},
+                {"name": "ink", "hex": "#202b29"},
+                {"name": "signal", "hex": "#d9482b"},
+            ],
+            "type": {"display": "Georgia, 'Times New Roman', serif", "body": "ui-sans-serif, system-ui, sans-serif"},
         },
     ]
     return json.dumps({"directions": cards})
@@ -162,7 +188,7 @@ def install_provider_mock(monkeypatch, *, fail: str | None = None):
 
     async def fake_chat(config, messages, *, max_tokens, **_):
         system = messages[0]["content"]
-        if "creative director" in system:
+        if "creative director" in system and "exactly three materially different" not in system:
             suggestions = [
                 {"kind": "refine", "title": "Sharpen the note", "change": "Make the note card easier to read."},
                 {"kind": "expand", "title": "Add a second note", "change": "Add a second saved note below the first."},
@@ -230,10 +256,10 @@ def test_sample_workflow_refines_immutably_and_reopens_without_generation(client
     ).json()
     assert duplicate["operation_id"] == first["operation_id"]
     directions = wait_for_operation(client, first["operation_id"])
-    assert directions["status"] == "succeeded"
+    assert directions["status"] == "succeeded", directions["error"]
     assert len(directions["result"]["directions"]) == 3
     assert "inferred" in directions["result"]["directions"][0]["behavior_assumption"]
-    assert calls[0]["max_tokens"] == 1600
+    assert calls[0]["max_tokens"] == min(12000, 32000)
     vision_content = calls[0]["messages"][1]["content"]
     assert isinstance(vision_content, list)
     assert any(
@@ -281,6 +307,14 @@ def test_sample_workflow_refines_immutably_and_reopens_without_generation(client
         json={"instruction": "Give the item a more tactile open state."},
     ).json()
     refined = wait_for_operation(client, refinement["operation_id"])
+    prompts = [json.dumps(call["messages"]) for call in calls]
+    prototype_prompt = next(text for text in prompts if "Additional user direction" in text)
+    refine_prompt = next(text for text in prompts if "Refine the existing source" in text)
+    assert "--color-" in prototype_prompt
+    assert "--color-" not in refine_prompt
+    assert "Taste standard" in prototype_prompt
+    assert "Taste standard" not in refine_prompt
+    assert "including none" in calls[0]["messages"][0]["content"]
     assert refined["status"] == "succeeded", refined.get("error")
     revision2_id = refined["result"]["revision_id"]
     revision2 = client.get(f"/api/revisions/{revision2_id}").json()
@@ -414,19 +448,63 @@ def test_settings_redact_keys_from_reads_and_validation_errors(client):
     assert "input" not in rejected.text
 
 
-def test_provider_models_route_returns_popular_list_and_degrades_offline(client, monkeypatch):
-    async def popular(limit):
-        return ["one/model", "two/model"][:limit]
+def test_provider_models_route_lists_saved_and_preset_urls_only(client, monkeypatch):
+    configure_provider(client)
+    calls = []
 
-    async def unreachable(limit):
+    async def listed(url, key=""):
+        calls.append((url, key))
+        return [{"id": "one/model", "name": "One"}]
+
+    async def unreachable(url, key=""):
         raise httpx.ConnectError("offline")
 
-    monkeypatch.setattr(app_module, "popular_openrouter_models", popular)
-    assert client.get("/api/provider-models").json() == {
-        "models": ["one/model", "two/model"], "source": "openrouter-popular",
+    monkeypatch.setattr(app_module, "list_models", listed)
+    saved = client.get("/api/provider-models", params={"url": PROVIDER_URL})
+    assert saved.json() == {"models": [{"id": "one/model", "name": "One"}], "source": "provider"}
+    preset = client.get(
+        "/api/provider-models", params={"url": "https://openrouter.ai/api/v1/chat/completions"}
+    )
+    assert preset.status_code == 200
+    assert calls == [
+        (PROVIDER_URL, API_KEY),
+        ("https://openrouter.ai/api/v1/chat/completions", ""),
+    ]
+    other = client.get("/api/provider-models", params={"url": "https://elsewhere.example/v1/chat/completions"})
+    assert other.status_code == 422
+    assert API_KEY not in other.text
+    monkeypatch.setattr(app_module, "list_models", unreachable)
+    assert client.get("/api/provider-models", params={"url": PROVIDER_URL}).json() == {
+        "models": [], "source": "unavailable",
     }
-    monkeypatch.setattr(app_module, "popular_openrouter_models", unreachable)
-    assert client.get("/api/provider-models").json() == {"models": [], "source": "unavailable"}
+
+
+def test_list_models_keeps_only_chat_completion_models(monkeypatch):
+    seen = {}
+
+    def reply(request):
+        seen["url"] = str(request.url)
+        seen["auth"] = request.headers.get("authorization")
+        return httpx.Response(200, json={"data": [
+            {"id": "chat/plain", "name": "Plain"},
+            {"id": "chat/typed", "type": "chat"},
+            {"id": "embed/one", "type": "embedding"},
+            {"id": "messages/only", "supported_endpoints": ["/messages"]},
+            {"id": "both/endpoints", "supported_endpoints": ["/chat/completions", "/messages"]},
+            {"name": "no id"},
+        ]})
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        provider_module.httpx, "AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(reply), **kwargs),
+    )
+    models = asyncio.run(provider_module.list_models("https://lister.example/v1/chat/completions", "k"))
+    assert [model["id"] for model in models] == ["chat/plain", "chat/typed", "both/endpoints"]
+    assert models[0]["name"] == "Plain" and models[1]["name"] == ""
+    assert seen == {"url": "https://lister.example/v1/models", "auth": "Bearer k"}
+    with pytest.raises(ValueError):
+        provider_module.models_url("https://lister.example/v1/responses")
 
 
 def test_generation_without_provider_fails_with_setup_message(client, monkeypatch):
@@ -799,7 +877,7 @@ def test_missing_video_asset_is_reported_and_visible_without_a_fake_video(client
     assert any(item["status"] == "needs_asset" for item in revision["requirements"])
     assert "<video" not in revision["source_html"]
     preview = client.get(f"/api/revisions/{revision_id}/preview")
-    assert "needs a compatible video asset" in preview.text
+    assert "Upload an MP4 or WebM asset to provide real video playback." in preview.text
     assert "<video" not in preview.text
 
 
@@ -891,7 +969,12 @@ def test_one_evidence_driven_repair_uses_configured_token_bound(client, monkeypa
     ).json()
     operation = wait_for_operation(client, selection["operation_id"])
     assert operation["status"] == "succeeded", operation.get("error")
-    assert sum(call["max_tokens"] == 8400 for call in calls) == 2
+    artifact_calls = [
+        call for call in calls
+        if "exactly three materially different" not in call["messages"][0]["content"]
+        and "creative director" not in call["messages"][0]["content"]
+    ]
+    assert [call["max_tokens"] for call in artifact_calls] == [8400, 8400]
     revision = client.get(f"/api/revisions/{operation['result']['revision_id']}").json()
     assert revision["checks"]["repair_attempted"] is True
     assert revision["source_html"].find("Repaired") >= 0
@@ -1128,6 +1211,78 @@ def test_refine_sends_picked_parts_to_the_model_and_limits_them(client, monkeypa
     assert "picked these parts" not in calls[-1]["messages"][1]["content"]
 
 
+def refine_with_views(client, monkeypatch, key, views, *, vision=True, **body):
+    calls = install_provider_mock(monkeypatch)
+    configure_provider(client, vision=vision)
+    revision_id = build_revision(client, key)
+    seen = []
+    async def fake_capture(source, targets):
+        seen.append(targets)
+        return views
+    monkeypatch.setattr(app_module, "capture_views", fake_capture)
+    response = client.post(
+        f"/api/revisions/{revision_id}/refine",
+        headers=same_origin(**{"Idempotency-Key": key + "-refine"}),
+        json={"instruction": "Make this softer.", **body},
+    )
+    assert wait_for_operation(client, response.json()["operation_id"])["status"] == "succeeded"
+    return calls[-1]["messages"][1]["content"], seen
+
+
+def test_refine_sends_current_screen_images(client, monkeypatch):
+    views = ([
+        {"label": "Current version at 1280x800", "media_type": "image/jpeg", "bytes": b"view"},
+        {"label": "Close-up of the picked part: note-card", "media_type": "image/jpeg", "bytes": b"part"},
+    ], None)
+    content, seen = refine_with_views(client, monkeypatch, "shots", views)
+    assert len(seen) == 1
+    assert isinstance(content, list)
+    urls = [part["image_url"]["url"] for part in content if part["type"] == "image_url"]
+    assert urls == [
+        "data:image/jpeg;base64," + base64.b64encode(b"view").decode("ascii"),
+        "data:image/jpeg;base64," + base64.b64encode(b"part").decode("ascii"),
+    ]
+    texts = [part["text"] for part in content if part["type"] == "text"]
+    assert "Current version at 1280x800:" in texts
+    assert "Close-up of the picked part: note-card:" in texts
+    assert "Screenshots of the current version are attached." in texts[0]
+
+
+def test_refine_without_screenshot_sends_no_screen_images(client, monkeypatch):
+    views = ([{"label": "Current version at 1280x800", "media_type": "image/jpeg", "bytes": b"view"}], None)
+    content, seen = refine_with_views(client, monkeypatch, "noshot", views, screenshot=False)
+    assert seen == []
+    assert isinstance(content, str)
+    assert "Screenshots of the current version" not in content
+
+
+def test_refine_with_vision_off_skips_capture(client, monkeypatch):
+    content, seen = refine_with_views(client, monkeypatch, "novision", ([], None), vision=False)
+    assert seen == []
+    assert isinstance(content, str)
+
+
+def test_refine_continues_when_capture_fails(client, monkeypatch):
+    content, seen = refine_with_views(client, monkeypatch, "capfail", ([], "Screenshot unavailable: boom"))
+    assert len(seen) == 1
+    assert isinstance(content, str)
+    assert "A screenshot of the current version could not be taken: Screenshot unavailable: boom." in content
+
+
+def test_suggestions_use_bounded_output_cap(client, monkeypatch):
+    caps = []
+    install_provider_mock(monkeypatch)
+    original = app_module.chat_completion
+    async def spy(config, messages, *, max_tokens, **kwargs):
+        if "creative director" in messages[0]["content"] and "exactly three materially different" not in messages[0]["content"]:
+            caps.append(max_tokens)
+        return await original(config, messages, max_tokens=max_tokens, **kwargs)
+    monkeypatch.setattr(app_module, "chat_completion", spy)
+    configure_provider(client, code_max_tokens=50000)
+    wait_for_suggestions(client, build_revision(client, "cap"))
+    assert caps == [16000]
+
+
 def wait_for_suggestions(client, revision_id: str) -> dict:
     for _ in range(300):
         revision = client.get("/api/revisions/" + revision_id).json()
@@ -1173,3 +1328,90 @@ def test_failed_suggestions_can_be_requested_again(client, monkeypatch):
     assert client.post(f"/api/revisions/{revision_id}/suggestions", headers=same_origin()).status_code == 202
     assert wait_for_suggestions(client, revision_id)["suggestions_status"] == "ready"
     assert client.post("/api/revisions/missing/suggestions", headers=same_origin()).status_code == 404
+
+
+def direction_card(**changes) -> dict:
+    card = json.loads(directions_payload())["directions"][0]
+    card.update(changes)
+    return card
+
+
+def test_direction_palette_and_type_are_kept_and_normalised():
+    cleaned = app_module._clean_direction(direction_card())
+    assert cleaned["palette"][0] == {"name": "paper", "hex": "#f2eee5"}
+    assert len(cleaned["palette"]) == 4
+    assert cleaned["type"]["display"] == "Georgia, 'Times New Roman', serif"
+
+
+@pytest.mark.parametrize(
+    "palette",
+    [
+        [{"name": "a", "hex": "#12345"}] * 4,
+        [{"name": "a", "hex": "#12345g"}] * 4,
+        [{"name": "a", "hex": "#123456"}] * 3,
+        [{"name": "a", "hex": "#123456"}] * 7,
+        [{"name": "", "hex": "#123456"}] * 4,
+        "red",
+    ],
+)
+def test_invalid_palette_is_omitted_and_the_card_is_kept(palette):
+    cleaned = app_module._clean_direction(direction_card(palette=palette))
+    assert "palette" not in cleaned
+    assert cleaned["title"] == "The Atlas Wall"
+    assert "type" in cleaned
+
+
+def test_font_stack_with_unsafe_characters_omits_type():
+    cleaned = app_module._clean_direction(
+        direction_card(type={"display": "Georgia; background:url(x)", "body": "system-ui, sans-serif"})
+    )
+    assert "type" not in cleaned
+    assert "palette" in cleaned
+
+
+def test_old_direction_without_palette_or_type_still_loads(client):
+    configure_provider(client)
+    project_id = create_project(client)
+    old = {"directions": [{k: v for k, v in c.items() if k not in {"palette", "type"}} | {"layout": "generated"}
+                          for c in json.loads(directions_payload())["directions"]]}
+    with connect(client.app.state.data_dir, immediate=True) as db:
+        db.execute(
+            "INSERT INTO operations (id,project_id,kind,status,idempotency_key,fingerprint,request_json,result_json,created_at,updated_at) "
+            "VALUES ('old-dirs',?,'directions','succeeded','old-dirs-key','old-dirs-fp','{}',?,?,?)",
+            (project_id, json_dump(old), now(), now()),
+        )
+    response = client.get("/api/projects/" + project_id)
+    assert response.status_code == 200
+    assert len(response.json()["latest_directions"]["directions"]) == 3
+    assert "palette" not in response.json()["latest_directions"]["directions"][0]
+
+
+def test_progress_cards_returns_only_complete_cards_and_respects_strings():
+    progress.start("cards-op", "generating", 2400)
+    record = progress.recorder("cards-op")
+    first = {"id": "a", "title": "Brace } and { in text", "note": 'quote \\" and ]'}
+    record('{"directions":[' + json.dumps(first) + ', {"id":"b","title":"half')
+    try:
+        found = progress.cards("cards-op")
+        assert found == {"active": True, "cards": [first]}
+        record('"}]}')
+        assert [c["id"] for c in progress.cards("cards-op")["cards"]] == ["a", "b"]
+    finally:
+        progress.finish("cards-op")
+    assert progress.cards("cards-op") == {"active": False, "cards": []}
+
+
+def test_cards_endpoint_returns_only_validated_cards(client):
+    progress.start("cards-api", "generating", 2400)
+    try:
+        good = direction_card(palette=[{"name": "a", "hex": "#ABCDEF"}] * 4)
+        progress.recorder("cards-api")(
+            '{"directions":[' + json.dumps(good) + ',{"id":"Bad Id","title":"x"},{"id":"half"'
+        )
+        body = client.get("/api/operations/cards-api/cards").json()
+    finally:
+        progress.finish("cards-api")
+    assert body["active"] is True
+    assert [c["id"] for c in body["cards"]] == ["atlas-wall"]
+    assert body["cards"][0]["palette"][0]["hex"] == "#abcdef"
+    assert client.get("/api/operations/cards-api/cards").json() == {"active": False, "cards": []}

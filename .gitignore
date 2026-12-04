@@ -6,3 +6,4 @@ build/
 *.egg-info/
 *.py[cod]
 .playwright-mcp/
+.baton/

@@ -3,9 +3,11 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import importlib.util
 import json
 import os
 import re
+import shutil
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -15,7 +17,7 @@ from urllib.parse import urlsplit
 import httpx
 from fastapi import FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -31,15 +33,21 @@ from .assets import (
     render_assets,
     validate_asset,
 )
-from .checks import browser_check
+from .checks import browser_check, capture_views, screenshot_page
 from .provider import (
     PROVIDER_PRESETS,
     ProviderError,
+    ProviderSettings,
     chat_completion,
-    popular_openrouter_models,
+    list_models,
+    normalize_provider_url,
     settings as provider_settings,
+    test_connection,
     validate_settings,
 )
+from . import enhance as enhance_tools
+from . import handoff as handoff_tools
+from . import skills as skill_tools
 from .store import connect, data_path, init_db, json_dump, json_load, mark_unfinished_interrupted, now
 
 
@@ -48,6 +56,7 @@ MAX_ACTIVE_OPERATIONS = 4
 MAX_BRIEF_LENGTH = 5000
 MAX_STEER_LENGTH = 1000
 MAX_INSTRUCTION_LENGTH = 2000
+VIDEO_ROW_REQUEST = "Uploaded video playback"
 STATIC_DIR = Path(__file__).parent / "static"
 
 _DIRECTION_FIELDS = ("title", "thesis", "axis", "benefit", "tradeoff", "behavior_assumption")
@@ -62,8 +71,30 @@ DIRECTIONS_FORMAT = {
                 "maxItems": 3,
                 "items": {
                     "type": "object",
-                    "properties": {"id": {"type": "string"}, **{f: {"type": "string"} for f in _DIRECTION_FIELDS}},
-                    "required": ["id", *_DIRECTION_FIELDS],
+                    "properties": {
+                        "id": {"type": "string"},
+                        **{f: {"type": "string"} for f in _DIRECTION_FIELDS},
+                        "palette": {
+                            "type": "array",
+                            "minItems": 4,
+                            "maxItems": 6,
+                            "items": {
+                                "type": "object",
+                                "properties": {"name": {"type": "string"}, "hex": {"type": "string"}},
+                                "required": ["name", "hex"],
+                                "additionalProperties": False,
+                            },
+                        },
+                        "signature": {"type": "string"},
+                        "techniques": {"type": "array", "minItems": 2, "maxItems": 5, "items": {"type": "string"}},
+                        "type": {
+                            "type": "object",
+                            "properties": {"display": {"type": "string"}, "body": {"type": "string"}},
+                            "required": ["display", "body"],
+                            "additionalProperties": False,
+                        },
+                    },
+                    "required": ["id", *_DIRECTION_FIELDS, "signature", "techniques", "palette", "type"],
                     "additionalProperties": False,
                 },
             }
@@ -112,8 +143,8 @@ SUGGESTIONS_FORMAT = {
                     "type": "object",
                     "properties": {
                         "kind": {"type": "string", "enum": list(SUGGESTION_KINDS)},
-                        "title": {"type": "string"},
-                        "change": {"type": "string"},
+                        "title": {"type": "string", "maxLength": 80},
+                        "change": {"type": "string", "maxLength": 600},
                     },
                     "required": ["kind", "title", "change"],
                     "additionalProperties": False,
@@ -137,6 +168,26 @@ class ProjectInput(BaseModel):
     reference_intent: Literal["inspire", "reconstruct"] = "inspire"
 
 
+class ProjectUpdateInput(BaseModel):
+    title: str | None = Field(default=None, max_length=100)
+    brief: str | None = Field(default=None, max_length=MAX_BRIEF_LENGTH)
+    reference_intent: Literal["inspire", "reconstruct"] | None = None
+
+
+class ProviderModelsInput(BaseModel):
+    provider_url: str = Field(max_length=1000)
+    api_key: str | None = Field(default=None, max_length=4096)
+    refresh: bool = False
+
+
+class TestSettingsInput(BaseModel):
+    provider_url: str = Field(max_length=1000)
+    model: str = Field(max_length=200)
+    api_key: str | None = Field(default=None, max_length=4096)
+    clear_api_key: bool = False
+    request_timeout: int = Field(default=30, ge=5, le=3600)
+
+
 class DirectionsInput(BaseModel):
     steer: str = Field(default="", max_length=MAX_STEER_LENGTH)
 
@@ -145,6 +196,7 @@ class SelectionInput(BaseModel):
     direction_operation_id: str = Field(min_length=1, max_length=100)
     direction_id: str = Field(min_length=1, max_length=100)
     additional_instruction: str = Field(default="", max_length=MAX_INSTRUCTION_LENGTH)
+    palette: list[dict[str, str]] | None = Field(default=None, max_length=6)
 
 
 class RefinementTarget(BaseModel):
@@ -157,6 +209,25 @@ class RefinementTarget(BaseModel):
 class RefinementInput(BaseModel):
     instruction: str = Field(min_length=1, max_length=MAX_INSTRUCTION_LENGTH)
     targets: list[RefinementTarget] = Field(default_factory=list, max_length=5)
+    screenshot: bool = True
+
+
+class SkillInput(BaseModel):
+    include_reference: bool = False
+    include_screenshot: bool = False
+    include_lineage: bool = False
+    focus: str = Field(default="", max_length=MAX_STEER_LENGTH)
+
+
+class SkillEditInput(BaseModel):
+    skill_md: str = Field(min_length=1, max_length=60000)
+
+
+class EnhanceInput(BaseModel):
+    text: str = Field(min_length=1, max_length=5000)
+    mode: Literal["brief", "edit"]
+    level: Literal["subtle", "bold", "extreme"]
+    revision_id: str | None = Field(default=None, max_length=100)
 
 
 class SettingsInput(BaseModel):
@@ -169,6 +240,20 @@ class SettingsInput(BaseModel):
     reasoning_effort: Literal["", "low", "medium", "high", "max"] = ""
     auto_repair: bool = True
     request_timeout: int = Field(default=180, ge=30, le=3600)
+    review_model: str | None = Field(default=None, max_length=200)
+    review_enabled: bool | None = None
+    auto_improve: bool | None = None
+
+
+def _review_setting_rows(body: SettingsInput) -> list[tuple[str, str]]:
+    rows = []
+    if body.review_model is not None:
+        rows.append(("review_model", body.review_model.strip()))
+    for name in ("review_enabled", "auto_improve"):
+        value = getattr(body, name)
+        if value is not None:
+            rows.append((name, "true" if value else "false"))
+    return rows
 
 
 def _same_origin(origin: str, request: Request) -> bool:
@@ -200,8 +285,9 @@ def _response_headers(response: Response) -> None:
         response.headers["Content-Security-Policy"] = (
             "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
             "img-src 'self' data: blob:; connect-src 'self'; frame-src 'self'; "
-            "object-src 'none'; base-uri 'self'; form-action 'self'"
+            "object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
         )
+        response.headers["X-Frame-Options"] = "DENY"
 
 
 def _now_stamp() -> str:
@@ -336,7 +422,14 @@ def _create_operation(
 def _launch(app: FastAPI, operation_id: str) -> None:
     task = asyncio.create_task(_run_operation(app, operation_id))
     app.state.tasks.add(task)
-    task.add_done_callback(app.state.tasks.discard)
+    app.state.operation_tasks[operation_id] = task
+
+    def cleanup(done_task: asyncio.Task) -> None:
+        app.state.tasks.discard(done_task)
+        if app.state.operation_tasks.get(operation_id) is done_task:
+            app.state.operation_tasks.pop(operation_id, None)
+
+    task.add_done_callback(cleanup)
 
 
 async def _run_operation(app: FastAPI, operation_id: str) -> None:
@@ -368,7 +461,7 @@ async def _run_operation(app: FastAPI, operation_id: str) -> None:
                 )
 
             if kind == "directions":
-                result, model_name = await _generate_directions(root, config, request_data)
+                result, model_name = await _generate_directions(root, config, request_data, operation_id)
                 with connect(root, immediate=True) as db:
                     db.execute(
                         """
@@ -427,7 +520,7 @@ async def _run_operation(app: FastAPI, operation_id: str) -> None:
                     checks=outcome["checks"],
                     source_html=outcome["source_html"],
                 )
-                _launch_suggestions(app, revision_id)
+                _after_publish(app, revision_id)
                 return
 
             if kind == "refine":
@@ -441,6 +534,32 @@ async def _run_operation(app: FastAPI, operation_id: str) -> None:
                     _alternative_direction(root, parent["alternative_id"])
                 )
                 instruction = request_data["instruction"]
+                targets = request_data.get("targets") or []
+                lineage = _revision_lineage(root, parent)
+                prior_instructions = [
+                    item["instruction"].strip()
+                    for item in lineage
+                    if item.get("instruction") and item["instruction"].strip()
+                ]
+                parent_checks = json_load(parent["checks_json"]) or {}
+                narrow_obs = parent_checks.get("narrow") or {}
+                wants_narrow = bool(
+                    request_data.get("_improve_from_review")
+                    or narrow_obs.get("horizontal_overflow")
+                    or (narrow_obs.get("visual") or {}).get("blank_canvases")
+                    or re.search(r"(?i)\b(mobile|phone|narrow|responsive|small screen|viewport|portrait|stack)\b", instruction)
+                )
+                view_images: list[dict] | None = None
+                view_error: str | None = None
+                if request_data.get("screenshot", True) and config.vision_supported:
+                    doc = _export_document(root, parent)
+                    if wants_narrow:
+                        try:
+                            view_images, view_error = await capture_views(doc, targets, include_narrow=True)
+                        except TypeError:
+                            view_images, view_error = await capture_views(doc, targets)
+                    else:
+                        view_images, view_error = await capture_views(doc, targets)
                 outcome, model_name = await _generate_artifact(
                     root,
                     config,
@@ -448,8 +567,11 @@ async def _run_operation(app: FastAPI, operation_id: str) -> None:
                     alternative,
                     instruction,
                     mode="refine",
-                    targets=request_data.get("targets") or [],
+                    targets=targets,
                     parent_html=parent["source_html"],
+                    prior_instructions=prior_instructions,
+                    view_images=view_images,
+                    view_error=view_error,
                     assets=request_data.get("_assets") or asset_snapshot(root, project_id),
                     operation_id=operation_id,
                 )
@@ -470,7 +592,21 @@ async def _run_operation(app: FastAPI, operation_id: str) -> None:
                     checks=outcome["checks"],
                     source_html=outcome["source_html"],
                 )
-                _launch_suggestions(app, revision_id)
+                _after_publish(app, revision_id)
+                return
+            if kind == "skill":
+                skill_id, model_name = await _generate_skill(
+                    root, config, operation_id, request_data
+                )
+                with connect(root, immediate=True) as db:
+                    db.execute(
+                        """
+                        UPDATE operations
+                        SET status = 'succeeded', stage=NULL, result_json = ?, model = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (json_dump({"skill_id": skill_id}), model_name, _now_stamp(), operation_id),
+                    )
                 return
             raise RuntimeError("Unknown operation type.")
     except asyncio.CancelledError:
@@ -489,9 +625,13 @@ async def _run_operation(app: FastAPI, operation_id: str) -> None:
                      _now_stamp(), operation_id),
                 )
                 if row["alternative_id"]:
-                    db.execute(
-                        "UPDATE alternatives SET status = 'failed' WHERE id = ?",
+                    has_revisions = db.execute(
+                        "SELECT 1 FROM revisions WHERE alternative_id = ? LIMIT 1",
                         (row["alternative_id"],),
+                    ).fetchone()
+                    db.execute(
+                        "UPDATE alternatives SET status = ? WHERE id = ?",
+                        ("ready" if has_revisions else "failed", row["alternative_id"]),
                     )
     finally:
         live.finish(operation_id)
@@ -587,48 +727,82 @@ async def _generate_suggestions(root: Path, config, revision: dict) -> list[dict
     if len(source) > MAX_SUGGEST_SOURCE:
         source = source[:80_000] + "\n<!-- middle of the source omitted -->\n" + source[-40_000:]
     checks = json_load(revision["checks_json"]) or {}
+    lineage = _revision_lineage(root, revision)
+    recent_edits = [
+        item["instruction"].strip()
+        for item in lineage
+        if item.get("instruction") and item["instruction"].strip()
+    ][-5:]
+    direction_summary = {
+        key: direction[key]
+        for key in ("title", "thesis", "axis", "signature", "techniques")
+        if direction.get(key)
+    }
+    visual_notes = {}
+    for vp in ("desktop", "narrow"):
+        vis = (checks.get(vp) or {}).get("visual") or {}
+        if vis:
+            visual_notes[vp] = {
+                "blank_canvases": vis.get("blank_canvases", 0),
+                "clipped_text_count": len(vis.get("clipped_text") or []),
+                "low_contrast_count": len(vis.get("low_contrast") or []),
+            }
     user_text = (
         "Project title: " + project["title"] + "\n"
         + "Brief: " + project["brief"] + "\n"
-        + "Chosen direction: " + str(direction.get("title", "")) + " - " + str(direction.get("thesis", "")) + "\n"
-        + "Instruction that produced this version: " + (revision["instruction"] or "(starting prototype)") + "\n"
+        + "Chosen direction: " + json.dumps(direction_summary, ensure_ascii=False) + "\n"
+        + "Edit history (oldest to newest): " + (json.dumps(recent_edits, ensure_ascii=False) if recent_edits else "(starting prototype)") + "\n"
         + "Requirement report: " + json.dumps(json_load(revision["requirements_json"]) or [], ensure_ascii=False) + "\n"
         + "Assumptions: " + json.dumps(json_load(revision["assumptions_json"]) or [], ensure_ascii=False) + "\n"
         + "Browser observations: "
-        + json.dumps({"status": checks.get("status"), "errors": (checks.get("errors") or [])[:5]}, ensure_ascii=False)
+        + json.dumps({"status": checks.get("status"), "errors": (checks.get("errors") or [])[:5], "visual": visual_notes}, ensure_ascii=False)
         + "\nCurrent source:\n" + source
     )
     prompt = (
         "You are the creative director for a browser prototype that was just built. Read the current "
-        "source and decide what the person would most enjoy doing next, like choosing a path in a "
-        "choose-your-own-adventure book. Write exactly three next steps. Return only one JSON object shaped as "
+        "source, the project's established visual world, and what the creator has already shaped, then propose "
+        "the three most compelling, tasteful next moves. Write exactly three next steps, one of each kind "
+        "(refine, expand, twist). Return only one JSON object shaped as "
         '{"suggestions":[{"kind":"refine","title":"...","change":"..."}]}. '
-        "Use one of each kind. refine: polish or fix something visible in this source. "
-        "expand: add a feature or content that builds on what already exists. "
-        "twist: a surprising creative leap that changes the experience and keeps the brief. "
-        "title is at most eight words. change is one to three sentences, specific to elements in the source, "
-        "that a developer can apply without asking questions. Do not ask for external resources or invented "
-        "media. Do not repeat the instruction that produced this version."
+        "refine: elevate visual craft, polish, legibility, or fix a flaw visible in the current piece. "
+        "expand: deepen the experience with a feature, state, or sensory detail native to this world. "
+        "twist: a bold, tasteful creative leap (a fresh perspective, material shift, or surprising interaction) "
+        "that still honors the brief and established soul of the project. "
+        "Write in crisp, human creative-direction language — describe what the viewer sees, feels, or interacts "
+        "with while naming visible parts or data-component names, NEVER raw JavaScript formulas, variable names, "
+        "or CSS code snippets. "
+        "title is at most 8 words (under 80 characters). change is 1 to 3 concise sentences (under 550 characters) "
+        "that a designer-developer can execute cleanly without asking questions. Do not ask for external resources "
+        "or invented media. Do not repeat earlier instructions."
     )
     response = await chat_completion(
         config,
         [{"role": "system", "content": prompt}, {"role": "user", "content": user_text}],
-        max_tokens=4000,
+        max_tokens=min(config.code_max_tokens, 16000),
         json_schema=SUGGESTIONS_FORMAT,
+        on_delta=lambda _text, reasoning=False: None,
     )
     raw = response["content"]
     payload = next((item for item in _json_objects(raw) if isinstance(item.get("suggestions"), list)), None)
     if payload is None or len(payload["suggestions"]) != 3:
         raise ProviderError("The provider did not return exactly three suggestions.", raw)
     cleaned = []
+    seen_kinds: set[str] = set()
     for item in payload["suggestions"]:
         if not isinstance(item, dict) or item.get("kind") not in SUGGESTION_KINDS:
             raise ProviderError("A suggestion had an invalid kind.", raw)
         title, change = item.get("title"), item.get("change")
-        if (not isinstance(title, str) or not title.strip() or len(title) > 80
-                or not isinstance(change, str) or not change.strip() or len(change) > 600):
+        if (not isinstance(title, str) or not title.strip()
+                or not isinstance(change, str) or not change.strip()):
             raise ProviderError("A suggestion was incomplete or too long.", raw)
-        cleaned.append({"kind": item["kind"], "title": title.strip(), "change": change.strip()})
+        title_clean = " ".join(title.split())
+        change_clean = " ".join(change.split())
+        if len(title_clean) > 80 or len(change_clean) > 600:
+            raise ProviderError("A suggestion was incomplete or too long.", raw)
+        seen_kinds.add(item["kind"])
+        cleaned.append({"kind": item["kind"], "title": title_clean, "change": change_clean})
+    if len(seen_kinds) != 3:
+        raise ProviderError("Suggestions must include one refine, one expand, and one twist.", raw)
     return cleaned
 
 
@@ -660,25 +834,167 @@ def _launch_suggestions(app: FastAPI, revision_id: str) -> None:
     task.add_done_callback(app.state.tasks.discard)
 
 
-async def _generate_directions(root: Path, config, request_data: dict) -> tuple[dict, str]:
+def _copy_suggestions(root: Path, source_id: str, revision_id: str) -> None:
+    source = _get_revision(root, source_id)
+    ready = bool(source and source["suggestions_status"] == "ready")
+    with connect(root, immediate=True) as db:
+        db.execute(
+            "UPDATE revisions SET suggestions_status = ?, suggestions_json = ?, suggestions_error = ? WHERE id = ?",
+            (
+                "ready" if ready else "failed",
+                source["suggestions_json"] if ready else None,
+                None if ready else "Suggestions were not available for the source version.",
+                revision_id,
+            ),
+        )
+
+
+def _after_publish(app: FastAPI, revision_id: str, *, copy_suggestions_from: str | None = None) -> None:
+    from .review import launch_after_publish
+
+    if copy_suggestions_from:
+        _copy_suggestions(app.state.data_dir, copy_suggestions_from, revision_id)
+        return
+
+    _launch_suggestions(app, revision_id)
+    launch_after_publish(app, revision_id)
+
+
+_HEX_COLOR = re.compile(r"#[0-9a-fA-F]{6}")
+_FONT_STACK = re.compile(r"[A-Za-z0-9 .,_'\"-]+")
+
+
+def _clean_palette(value) -> list[dict[str, str]] | None:
+    if not isinstance(value, list) or not 4 <= len(value) <= 6:
+        return None
+    colors = []
+    for item in value:
+        if not isinstance(item, dict):
+            return None
+        name, hex_value = item.get("name"), item.get("hex")
+        if not isinstance(name, str) or not name.strip() or len(name.strip()) > 40:
+            return None
+        if not isinstance(hex_value, str) or not _HEX_COLOR.fullmatch(hex_value.strip()):
+            return None
+        colors.append({"name": name.strip(), "hex": hex_value.strip().lower()})
+    return colors
+
+
+def _clean_type(value) -> dict[str, str] | None:
+    if not isinstance(value, dict):
+        return None
+    stacks = {}
+    for key in ("display", "body"):
+        stack = value.get(key)
+        if not isinstance(stack, str) or not stack.strip() or len(stack.strip()) > 240 or not _FONT_STACK.fullmatch(stack.strip()):
+            return None
+        stacks[key] = stack.strip()
+    return stacks
+
+
+def _clean_direction(card, raw: str | None = None) -> dict:
+    if not isinstance(card, dict):
+        raise ProviderError("A direction card was incomplete.", raw)
+    direction_id = card.get("id")
+    if not isinstance(direction_id, str) or not re.fullmatch(r"[a-z0-9-]{1,50}", direction_id):
+        raise ProviderError("A direction card had an invalid identifier.", raw)
+    cleaned = {"id": direction_id}
+    for field in _DIRECTION_FIELDS:
+        value = card.get(field)
+        if not isinstance(value, str) or not value.strip() or len(value) > 600:
+            raise ProviderError("A direction card was incomplete or too long.", raw)
+        cleaned[field] = value.strip()
+    palette = _clean_palette(card.get("palette"))
+    if palette:
+        cleaned["palette"] = palette
+    type_stacks = _clean_type(card.get("type"))
+    if type_stacks:
+        cleaned["type"] = type_stacks
+    signature = card.get("signature")
+    if isinstance(signature, str) and signature.strip() and len(signature) <= 400:
+        cleaned["signature"] = signature.strip()
+    techniques = card.get("techniques")
+    if isinstance(techniques, list):
+        kept = [item.strip() for item in techniques if isinstance(item, str) and item.strip() and len(item) <= 200][:5]
+        if kept:
+            cleaned["techniques"] = kept
+    cleaned["layout"] = "generated"
+    return cleaned
+
+
+def _recent_direction_looks(root: Path, project_id: str, limit: int = 8) -> str:
+    """High-level archetypes recently explored in other projects (omitting font stacks so desktop fonts aren't exhausted)."""
+    with connect(root) as db:
+        rows = db.execute(
+            "SELECT result_json FROM operations WHERE kind='directions' AND status='succeeded' "
+            "AND project_id != ? ORDER BY created_at DESC LIMIT 6",
+            (project_id,),
+        ).fetchall()
+    looks: list[str] = []
+    for row in rows:
+        for card in (json_load(row["result_json"]) or {}).get("directions", []):
+            if not isinstance(card, dict) or not card.get("title"):
+                continue
+            axis = str(card.get("axis", "")).strip()[:80]
+            looks.append(str(card["title"]) + (f" ({axis})" if axis else ""))
+            if len(looks) >= limit:
+                return "; ".join(looks)
+    return "; ".join(looks)
+
+
+def _project_direction_history(root: Path, project_id: str, limit: int = 9) -> str:
+    """Prior directions already explored in THIS project so 'Try three more' discovers fresh ground."""
+    with connect(root) as db:
+        rows = db.execute(
+            "SELECT result_json FROM operations WHERE kind='directions' AND status='succeeded' "
+            "AND project_id = ? ORDER BY created_at DESC LIMIT 4",
+            (project_id,),
+        ).fetchall()
+    prior: list[str] = []
+    seen: set[str] = set()
+    for row in rows:
+        for card in (json_load(row["result_json"]) or {}).get("directions", []):
+            if not isinstance(card, dict) or not card.get("title"):
+                continue
+            title = str(card["title"]).strip()
+            if title.lower() in seen:
+                continue
+            seen.add(title.lower())
+            thesis = str(card.get("thesis", "")).strip()[:120]
+            prior.append(f"{title}: {thesis}" if thesis else title)
+            if len(prior) >= limit:
+                return "; ".join(prior)
+    return "; ".join(prior)
+
+
+async def _generate_directions(root: Path, config, request_data: dict, operation_id: str) -> tuple[dict, str]:
     project = _get_project(root, request_data["project_id"])
     if not project:
         raise RuntimeError("The saved project could not be found.")
     project = _with_reference_snapshot(project, request_data.get("_reference"))
     reference = _reference_data(root, project)
+    steer = (request_data.get("steer") or "").strip()
+    intent = project["reference_intent"]
 
     user_text = (
         "Project title: " + project["title"] + "\n"
         + "Brief: " + project["brief"] + "\n"
-        + "Reference intent: " + project["reference_intent"] + "\n"
-        + "Additional exploration: " + (request_data.get("steer") or "(none)") + "\n"
+        + "Reference intent: " + intent + "\n"
+        + ("Primary steering directive (all three directions must honor this while diverging within it): " + steer + "\n"
+           if steer else "Additional exploration: (none)\n")
         + "Uploaded asset manifest (metadata only): "
         + json.dumps(public_assets(request_data.get("_assets") or []), ensure_ascii=False)
         + "\n"
     )
     if reference and config.vision_supported:
+        intent_note = (
+            "Reconstruct intent: faithfully preserve the attached reference's subject, identity, and visual character "
+            "across all three directions; diverge on rendering craft, materiality, lighting, staging, and interaction."
+            if intent == "reconstruct"
+            else "Inspire intent: use the attached reference as visual energy, mood, or form evidence and reinterpret it freely across three distinct worlds."
+        )
         user_content = [
-            {"type": "text", "text": user_text + "Use the attached reference as requested."},
+            {"type": "text", "text": user_text + intent_note},
             {
                 "type": "image_url",
                 "image_url": {
@@ -691,25 +1007,65 @@ async def _generate_directions(root: Path, config, request_data: dict) -> tuple[
         if reference:
             user_text += "A reference image exists, but vision is disabled for this model configuration."
         user_content = user_text
+    recent_looks = _recent_direction_looks(root, project["id"])
+    prior_same = _project_direction_history(root, project["id"])
     prompt = (
-        "Create exactly three materially different creative directions for a browser UI. "
-        "Treat a reference as visual evidence only; do not claim it specifies behavior. "
-        "Use the stated intent and keep each direction specific. "
-        "Return only one JSON object shaped as "
-        '{"directions":[{"id":"short-kebab-id","title":"...","thesis":"...",'
-        '"axis":"...", "benefit":"...", "tradeoff":"...", '
-        '"behavior_assumption":"..."}]}. '
-        "For every behavior assumption, explicitly say it is inferred and editable. "
-        "If no behavior assumption applies, say so."
+        "You are the creative director for exactly one project. Treat this brief as one of one: nothing you "
+        "made for other projects applies here, and you have no fixed house style.\n"
+        "Before you write anything, reason deeply and adaptively about this specific situation. What world is "
+        "this from? Who is it for, and what do they genuinely find extraordinary? What are the genre's craft "
+        "traditions, materials, spatial logic, rhythm, and vocabulary — and what cliches would make it look "
+        "generic? Meet the user where they are: if the user already expressed a clear visual sensibility or "
+        "constraint, honor it wholeheartedly; if the brief is wide open, explore the full creative potential "
+        "freshly without forcing any preset aesthetic.\n"
+        "Then create exactly three materially different directions for a browser experience. Make them "
+        "differ on real structural and experiential axes — such as information architecture, art direction, "
+        "interaction model, narrative framing, or rendering craft — never merely cosmetic color swaps. "
+        "When the reference intent is 'reconstruct', keep the reference's subject and identity faithful while "
+        "diverging on rendering technique, materiality, lighting, staging, and interaction. "
+        "Aim for an extraordinary result that can still be built reliably in one standalone HTML file with "
+        "inline CSS and JavaScript and no network. The full range of standalone browser craft is available, "
+        "chosen strictly by what the brief earns and never as defaults: expressive typographic systems, CSS "
+        "Grid and editorial layout architecture, procedural SVG illustration and filters, tactile state-driven "
+        "interfaces, calm stillness, Canvas 2D generative drawing, CSS 3D transforms, core Three.js WebGL with "
+        "custom shaders and render-target passes (no external addons), physics, scroll- or pointer-responsive "
+        "motion, and Web Audio synthesis. "
+        "Give each direction one defining creative move (signature) and the 2 to 5 concrete craft techniques "
+        "it relies on. Each direction decides how much motion its subject calls for, including none.\n"
+        "Treat a visual reference as visual evidence only; do not claim it dictates hidden behavior.\n"
+        "Palette: 4 to 6 colors as #rrggbb ordered purposefully for this direction (typically ground, surface, "
+        "primary ink/foreground, and key accents or signals). Name each color after something inside this "
+        "project's own world, never with generic role words. Type: a display and a body font stack built from "
+        "families installed on common desktop systems, each ending with a generic family, chosen authentically "
+        "for this genre. The preview blocks web fonts. Vary the typography across the three directions.\n"
+        "Derive every aesthetic, structural, chromatic, and tonal decision freshly from this brief's own world "
+        "— never fall back to stock templates or unrelated category defaults.\n"
+        + (
+            "Earlier directions already explored for THIS project (propose genuinely unexplored angles unless the "
+            "user steered toward evolving one): " + prior_same + ".\n"
+            if prior_same else ""
+        )
+        + (
+            "Recent directions in other unrelated projects (do not recycle these idioms unless this brief "
+            "independently calls for them): " + recent_looks + ".\n"
+            if recent_looks else ""
+        )
+        + "For every behavior assumption, note briefly that it is inferred and editable. If none applies, say so.\n"
+        "Return only one JSON object with a directions array of three objects. Each has the keys id (short "
+        "kebab-case), title, thesis, axis, benefit, tradeoff, behavior_assumption, signature, techniques "
+        "(array of short strings), palette (array of objects with name and hex), and type (object with "
+        "display and body)."
     )
+    live.start(operation_id, "generating", min(config.code_max_tokens, 32000))
     response = await chat_completion(
         config,
         [
             {"role": "system", "content": prompt},
             {"role": "user", "content": user_content},
         ],
-        max_tokens=1600,
+        max_tokens=min(config.code_max_tokens, 32000),
         json_schema=DIRECTIONS_FORMAT,
+        on_delta=live.recorder(operation_id),
     )
     raw = response["content"]
     payload = next((item for item in _json_objects(raw) if isinstance(item.get("directions"), list)), None)
@@ -721,30 +1077,178 @@ async def _generate_directions(root: Path, config, request_data: dict) -> tuple[
     safe_directions = []
     ids: set[str] = set()
     for card in directions:
-        if not isinstance(card, dict):
-            raise ProviderError("A direction card was incomplete.", raw)
-        direction_id = card.get("id")
-        if not isinstance(direction_id, str) or not re.fullmatch(r"[a-z0-9-]{1,50}", direction_id):
-            raise ProviderError("A direction card had an invalid identifier.", raw)
-        if direction_id in ids:
+        cleaned = _clean_direction(card, raw)
+        if cleaned["id"] in ids:
             raise ProviderError("Direction identifiers must be distinct.", raw)
-        ids.add(direction_id)
-        cleaned = {"id": direction_id}
-        for field in (
-            "title",
-            "thesis",
-            "axis",
-            "benefit",
-            "tradeoff",
-            "behavior_assumption",
-        ):
-            value = card.get(field)
-            if not isinstance(value, str) or not value.strip() or len(value) > 600:
-                raise ProviderError("A direction card was incomplete or too long.", raw)
-            cleaned[field] = value.strip()
-        cleaned["layout"] = "generated"
+        ids.add(cleaned["id"])
         safe_directions.append(cleaned)
     return {"directions": safe_directions}, response["model"]
+
+
+def _revision_lineage(root: Path, revision: dict) -> list[dict]:
+    chain, seen, current = [], set(), revision
+    while current and current["id"] not in seen:
+        seen.add(current["id"])
+        chain.append(current)
+        parent_id = current["parent_revision_id"]
+        current = _get_revision(root, parent_id) if parent_id else None
+    return list(reversed(chain))
+
+
+def _export_document(root: Path, revision: dict) -> str:
+    requirements = json_load(revision["requirements_json"]) or []
+    return render_assets(
+        root,
+        revision["source_html"],
+        json_load(revision["assets_json"]) or [],
+        vendor_path=STATIC_DIR / "vendor" / "studio-three.js",
+        needs_asset=_video_notice(requirements),
+    )
+
+
+def _skill_secret_markers(root: Path, config) -> list[str]:
+    return skill_tools.secret_markers(config.api_key, config.provider_url, root)
+
+
+async def _generate_skill(root: Path, config, operation_id: str, request_data: dict) -> tuple[str, str]:
+    revision = _get_revision(root, request_data["revision_id"])
+    project = _get_project(root, revision["project_id"]) if revision else None
+    if not revision or not project:
+        raise RuntimeError("The saved project or revision could not be found.")
+    direction = json_load(_alternative_direction(root, revision["alternative_id"])) or {}
+    lineage = _revision_lineage(root, revision)
+    instructions = [item["instruction"].strip() for item in lineage if item["instruction"].strip()]
+    source = revision["source_html"]
+    analysis = skill_tools.analyze_source(source)
+    prompt_source = source
+    if len(prompt_source) > MAX_SUGGEST_SOURCE:
+        prompt_source = source[:80_000] + "\n<!-- middle of the source omitted -->\n" + source[-40_000:]
+    focus = (request_data.get("focus") or "").strip()
+    user_text = (
+        "Project title: " + project["title"] + "\n"
+        + "Brief: " + project["brief"] + "\n"
+        + "Chosen direction: " + json.dumps(
+            {key: direction[key] for key in ("title", "thesis", "axis", "signature", "techniques", "palette", "type") if key in direction},
+            ensure_ascii=False,
+        ) + "\n"
+        + "Instructions in order (the first built the page; each later one refined, expanded, or corrected it): "
+        + json.dumps(instructions, ensure_ascii=False) + "\n"
+        + "Requirement report: " + json.dumps(json_load(revision["requirements_json"]) or [], ensure_ascii=False) + "\n"
+        + "Assumptions: " + json.dumps(json_load(revision["assumptions_json"]) or [], ensure_ascii=False) + "\n"
+        + "Measured from the final source: " + json.dumps(analysis, ensure_ascii=False) + "\n"
+        + ("Focus the skill on: " + focus + "\n" if focus else "")
+        + "Final source:\n" + prompt_source
+    )
+    prompt = (
+        "You distill a successful creative session into a reusable skill. The skill teaches another agent "
+        "to craft NEW pieces with the same aesthetic sensibility, structural rigor, and technical craft for "
+        "ANY subject — never a literal copy of this project's subject matter. Separate subject-specific "
+        "content (topic, data, copy, imagery) cleanly into variables. Distill the transferable visual logic, "
+        "proportions, craft judgment, and technical architecture into clear steps, decisions, and guardrails. "
+        "Interpret later user instructions accurately as refinements, expansions, or corrections, and encode the "
+        "resulting craft wisdom. Write steps in order, concrete and verifiable, saying what the builder should "
+        "see after each one. The output of the skill is one standalone HTML file with inline CSS and JS, "
+        "using no network and system font stacks. Three.js may be used only if the environment supplies it. "
+        "NEVER copy the finished page or large chunks of it. Snippets have at most 40 lines and only cover "
+        "reusable technical mechanisms (such as a shader, lighting rig, or layout pattern) that are hard to "
+        "recreate from prose alone. Use kebab-case for the name. The description says what the skill makes "
+        "and when to use it. Return only one JSON object shaped as "
+        '{"name":"...","description":"...","goal":"...","variables":[{"name":"...","meaning":"...","example":"..."}],'
+        '"done_means":["..."],"steps":[{"do":"...","expect":"...","if_not":"..."}],'
+        '"decisions":[{"choice":"...","reason":"..."}],"donts":[{"avoid":"...","because":"..."}],'
+        '"verify":["..."],"snippets":[{"purpose":"...","language":"css","code":"..."}]}. '
+        "Use 2 to 8 variables, 4 to 10 done_means, 4 to 14 steps, 3 to 12 decisions, 2 to 12 donts, "
+        "1 to 6 verify items and 0 to 3 snippets. Keep every text field under 600 characters."
+        + (" Emphasize this focus: " + focus if focus else "")
+    )
+    skill_tokens = min(config.code_max_tokens, 32000)
+    live.start(operation_id, "generating", skill_tokens)
+    response = await chat_completion(
+        config,
+        [{"role": "system", "content": prompt}, {"role": "user", "content": user_text}],
+        max_tokens=skill_tokens,
+        json_schema=skill_tools.SKILL_FORMAT,
+        on_delta=live.recorder(operation_id),
+    )
+    raw = response["content"]
+    payload = next((item for item in _json_objects(raw) if isinstance(item.get("steps"), list)), None)
+    if payload is None:
+        raise ProviderError("The provider did not return valid skill JSON.", raw)
+    data = skill_tools.clean_skill(payload, str(direction.get("title", "")), raw)
+    options = {
+        "include_reference": bool(request_data.get("include_reference")),
+        "include_screenshot": bool(request_data.get("include_screenshot")),
+        "include_lineage": bool(request_data.get("include_lineage")),
+        "focus": focus,
+    }
+    skill_md = skill_tools.render_skill_md(data, analysis, options)
+    markers = _skill_secret_markers(root, config)
+    if skill_tools.has_secret(skill_md, markers):
+        raise ProviderError(skill_tools.SECRET_MESSAGE, raw)
+    if skill_tools.leaks_source(skill_md, source):
+        raise ProviderError(skill_tools.LEAK_MESSAGE, raw)
+
+    _set_operation_stage(root, operation_id, "saving")
+    skill_id = str(uuid.uuid4())
+    files: dict[str, Any] = {
+        "references/tokens.md": {
+            "kind": "text",
+            "text": skill_tools.scrub_secret_lines(skill_tools.render_tokens_md(analysis, direction), markers),
+        },
+        "scripts/check_page.py": {
+            "kind": "text",
+            "text": (Path(__file__).parent / "skill_files" / "check_page.py").read_text(encoding="utf-8"),
+        },
+    }
+    if options["include_lineage"]:
+        files["references/lineage.md"] = {
+            "kind": "text",
+            "text": skill_tools.scrub_secret_lines(
+                skill_tools.render_lineage_md(project["brief"], instructions), markers
+            ),
+        }
+    if options["include_reference"] and revision["reference_path"]:
+        if _reference_data(root, revision):
+            files["assets/reference" + IMAGE_TYPES[revision["reference_type"]][0]] = {
+                "kind": "file",
+                "path": revision["reference_path"],
+                "media_type": revision["reference_type"],
+            }
+    if options["include_screenshot"]:
+        revision_assets = json_load(revision["assets_json"]) or []
+        requirements = json_load(revision["requirements_json"]) or []
+        page = preview_html(
+            render_assets(
+                root,
+                source,
+                revision_assets,
+                vendor_path=STATIC_DIR / "vendor" / "studio-three.js",
+                needs_asset=_video_notice(requirements),
+            )
+        )
+        image, reason = await screenshot_page(page)
+        if image:
+            relative = "skills/" + skill_id + "/final.png"
+            target = root / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(image)
+            files["assets/final.png"] = {"kind": "file", "path": relative, "media_type": "image/png"}
+        else:
+            options["screenshot_skipped"] = reason or "Screenshot unavailable."
+    with connect(root, immediate=True) as db:
+        db.execute(
+            """
+            INSERT INTO skills (
+                id, project_id, revision_id, parent_skill_id, operation_id, name, skill_md,
+                files_json, options_json, model, created_at
+            ) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                skill_id, revision["project_id"], revision["id"], operation_id, data["name"], skill_md,
+                json_dump(files), json_dump(options), response["model"], _now_stamp(),
+            ),
+        )
+    return skill_id, response["model"]
 
 
 def _reference_data(root: Path, project: dict) -> dict[str, Any] | None:
@@ -772,6 +1276,54 @@ def _reference_data(root: Path, project: dict) -> dict[str, Any] | None:
     return {"bytes": data, "media_type": media_type}
 
 
+def _style_guidance(direction: dict) -> str:
+    if not direction.get("palette") and not direction.get("type"):
+        return ""
+    return (
+        "Declare the direction palette as CSS custom properties on :root named --color-<name> and the type "
+        "stacks as --font-display and --font-body. Place the <style> block in <head> before the body.\n"
+    )
+
+
+CRAFT_STANDARD = (
+    "Taste standard for this first build. Reason holistically from the subject, never from a preset.\n"
+    "First decide in one sentence what this experience does for the person using it and what makes it "
+    "unmistakably belong to its own world. Let the genre and brief govern everything: a hushed editorial essay, "
+    "an exhilarating arcade game, a tactile 3D physical specimen, a dense interactive instrument, and a bold "
+    "expressive poster each have completely different visual grammar, density, color breadth, and rhythm.\n"
+    "Establish clear, intentional hierarchy that survives a squint — whether built around one dominant focal "
+    "stage, a framed physical artifact, or a balanced playfield and HUD. Commit to one cohesive defining move "
+    "rather than piling on competing gimmicks. Decide the amount of motion purely from the subject and brief, "
+    "including none; when motion or interaction is central, give it responsive, physical care.\n"
+    "Typography: choose scale contrast, measure, weight, and spacing that feel native to this world (for "
+    "editorial prose, comfortable reading measure and balanced headings; for tools, games, or posters, "
+    "genre-authentic legibility and presence). Color: derive every tone and contrast decision from the "
+    "subject's world — whether stark monochrome, disciplined single-accent, or a rich multi-signal palette "
+    "where every hue has clear meaning. Avoid generic template filler unless the brief earns it: no cookie-"
+    "cutter icon grids, no invented statistics, no decorative chrome without purpose, and no hype buzzwords "
+    "(revolutionize, supercharge, seamless, cutting-edge, unlock, empower, leverage, streamline, robust, "
+    "elevate, delve, world-class). Swap test: if another project's name could replace this one and nothing "
+    "breaks, sharpen the specificity until it could only belong here.\n"
+    "Finish and reliability: ensure the whole primary artifact fits cleanly inside both desktop (1280×800) "
+    "and mobile (390×844) viewports without clipping or horizontal overflow. Give every interactive element "
+    "clear hover, focus-visible, active, and disabled states. Keep changing numbers in tabular numerals. "
+    "Read :root CSS custom properties into Canvas/WebGL colors where practical so color tuning flows through. "
+    "Always draw a complete, legible initial frame immediately on load before pausing off-screen or hidden-tab "
+    "animation loops. Cap canvas devicePixelRatio at 2. Under prefers-reduced-motion, present a finished state "
+    "with gentler or static transitions that keep the full meaning.\n"
+)
+
+REFINE_CRAFT_STANDARD = (
+    "Holistic craft standard for this edit: honor the project's established visual world, color palette "
+    "(including any user color edits already in the source), and working interactions unless the instruction "
+    "explicitly asks to pivot. Match the user's exact scope and ambition with full visual and interactive "
+    "finish. When fixing broken framing, clipping, contrast, or layout issues — or executing an explicit "
+    "redesign — refactor root layout and structure cleanly rather than applying timid surface patches. Keep "
+    "copy specific and authentic with no invented numbers or hype filler, and verify clean framing on both "
+    "desktop and narrow viewports.\n"
+)
+
+
 async def _generate_artifact(
     root: Path,
     config,
@@ -782,54 +1334,64 @@ async def _generate_artifact(
     mode: str,
     targets: list[dict[str, str]] | None = None,
     parent_html: str | None = None,
+    prior_instructions: list[str] | None = None,
+    view_images: list[dict] | None = None,
+    view_error: str | None = None,
     assets: list[dict[str, Any]] | None = None,
     operation_id: str,
 ) -> tuple[dict[str, Any], str]:
     assets = assets or []
     allowed_asset_ids = {item["id"] for item in assets}
     reference = _reference_data(root, project)
+    lineage_instructions = [*(prior_instructions or []), instruction]
     requested_3d, requested_video = _feature_requests(
         "\n".join((project["brief"], direction.get("title", ""), direction.get("thesis", ""))),
         instruction,
+        history=lineage_instructions,
     )
     intent = project["reference_intent"]
     preamble = (
         "You are implementing a browser prototype, not writing a plan. Build one polished, responsive, "
         "accessible, standalone HTML document. Inline CSS and JavaScript. Preserve existing working "
-        "behavior and all unrelated visual/code decisions during refinement. Address every explicit "
-        "user requirement; do not silently drop a requirement. Use fixture content. Make declared "
-        "interactions work with keyboard input and respect reduced motion. Resize canvases with the "
-        "viewport. Use no network requests, external resources, package imports, forms, inline event "
-        "attributes, external links, or programmatic navigation. Use addEventListener and same-document "
-        "fragment links. Put a short descriptive data-component attribute on every meaningful part of "
-        "the page (header, each card or panel, controls, key text) and keep those names stable when "
-        "refining, so the user can point at parts. Refer to uploaded media only by the provided asset "
-        "IDs: use `studio-asset:<id>` "
-        "in HTML/CSS URLs or `STUDIO_ASSETS[\"<id>\"]` in JavaScript. Do not invent media URLs or "
-        "inline asset bytes. The global STUDIO_ASSETS dictionary is supplied at runtime/export. "
+        "behavior and unrelated visual/code decisions during refinement, while refactoring cleanly whenever "
+        "needed to fulfill the instruction or fix broken layout. Address every explicit user requirement; do "
+        "not silently drop a requirement. Populate with authentic, domain-specific local content (no network "
+        "fetches). Make declared interactions work with keyboard input and respect reduced motion. Resize "
+        "canvases cleanly with the viewport. Use no network requests, external resources, package imports, "
+        "<form> elements, Web Workers, inline event attributes, external links, target attributes, or "
+        "programmatic navigation. Use addEventListener and same-document fragment links. Put a short "
+        "descriptive data-component attribute on every meaningful part of the page (header, each card or "
+        "panel, controls, key text) and keep those names stable when refining, so the user can point at parts. "
+        "Refer to uploaded media only by the provided asset IDs: use `studio-asset:<id>` in HTML/CSS URLs or "
+        "`STUDIO_ASSETS[\"<id>\"]` in JavaScript. Do not invent media URLs or inline asset bytes. The global "
+        "STUDIO_ASSETS dictionary is supplied at runtime/export. "
         "If the request calls for 3D, three-dimensional, three D, or WebGL, implement a real Three.js "
-        "WebGLRenderer scene; CSS perspective/depth alone does not satisfy it. Do not import THREE or "
-        "use a CDN: window.THREE and THREE.GLTFLoader are supplied. If a GLB is supplied, load it via "
-        "THREE.GLTFLoader using its STUDIO_ASSETS data URL. If the request calls for video or "
-        "background video, use a provided MP4/WebM asset in a real <video> element with controls or "
-        "muted playback. With no compatible uploaded video, show an honest static fallback and report "
-        "needs_asset; never simulate video with CSS and claim it plays. Include a report of each user "
-        "requirement with status implemented, needs_asset, or unsupported, and concise assumptions. "
-        "The report describes your implementation intent, not verified runtime behavior. Return only "
-        "one strict JSON object with `html` (the full document), `requirements` (array of objects with "
-        "request/status/detail), and `assumptions` (array of strings). Do not use Markdown fences."
+        "WebGLRenderer scene; CSS perspective/depth alone does not satisfy it. Do not import THREE or use a "
+        "CDN: ONLY core window.THREE and THREE.GLTFLoader are supplied (examples/jsm addons such as "
+        "OrbitControls, EffectComposer, UnrealBloomPass, or RoomEnvironment are NOT bundled — implement "
+        "pointer orbit math and any WebGLRenderTarget shader passes directly). If a GLB is supplied, load it "
+        "via THREE.GLTFLoader using its STUDIO_ASSETS data URL. If the request calls for real video playback "
+        "or background video, use a provided MP4/WebM asset in a real <video> element with controls or muted "
+        "playback. With no compatible uploaded video, show an honest static fallback and report needs_asset; "
+        "never simulate video with CSS and claim it plays. Include a report of each user requirement with "
+        "status implemented, needs_asset, or unsupported, and concise assumptions. The report describes your "
+        "implementation intent, not verified runtime behavior. Return only one strict JSON object with `html` "
+        "(the full document), `requirements` (array of objects with request/status/detail), and `assumptions` "
+        "(array of strings). Do not use Markdown fences."
     )
     request_text = (
         "Project: " + project["title"] + "\n"
         + "Brief: " + project["brief"] + "\n"
         + "Reference intent: " + intent + "\n"
         + "Selected direction: " + json.dumps(direction, ensure_ascii=False) + "\n"
+        + (_style_guidance(direction) + CRAFT_STANDARD if mode == "prototype" else REFINE_CRAFT_STANDARD)
         + "Uploaded asset manifest (metadata only; binary content is not sent): "
         + json.dumps(public_assets(assets), ensure_ascii=False) + "\n"
     )
     if reference and config.vision_supported:
         request_text += (
-            "A reference image is attached. Follow its visual language according to the stated intent. "
+            ("The first attached image is the reference image. " if mode == "refine" and view_images else "")
+            + "A reference image is attached. Follow its visual language according to the stated intent. "
             "Behavior inferred from the image must be treated as an editable interpretation.\n"
         )
     elif reference:
@@ -839,9 +1401,15 @@ async def _generate_artifact(
     elif mode == "prototype":
         request_text += "Additional user direction: (none)\n"
     if mode == "refine":
+        if prior_instructions:
+            request_text += (
+                "Earlier user edits on this lineage (oldest first; preserve these choices unless superseded "
+                "by the new instruction): " + json.dumps(prior_instructions[-8:], ensure_ascii=False) + "\n"
+            )
         request_text += (
-            "Refine the existing source. Preserve everything not affected by the instruction and keep "
-            "the selected direction recognizable.\nInstruction: " + instruction + "\n"
+            "Refine the existing source. Where the existing source (including any manual color edits) diverges "
+            "from the original direction defaults, treat the existing source and newer user instructions as "
+            "authoritative.\nInstruction: " + instruction + "\n"
         )
         if targets:
             request_text += (
@@ -855,6 +1423,13 @@ async def _generate_artifact(
                 )
                 + "\n"
             )
+    if mode == "refine" and view_images:
+        request_text += (
+            "Screenshots of the current version are attached. Use them to see what the user sees; "
+            "the source below is the truth for structure.\n"
+        )
+    elif mode == "refine" and view_error:
+        request_text += "A screenshot of the current version could not be taken: " + view_error + ".\n"
     messages = [{"role": "system", "content": preamble}]
     user_content: Any = request_text
     if reference and config.vision_supported:
@@ -868,6 +1443,18 @@ async def _generate_artifact(
                 },
             },
         ]
+    if mode == "refine" and view_images:
+        if not isinstance(user_content, list):
+            user_content = [{"type": "text", "text": request_text}]
+        for image in view_images[:4]:
+            user_content.append({"type": "text", "text": image["label"] + ":"})
+            user_content.append({
+                "type": "image_url",
+                "image_url": {
+                    "url": "data:" + image["media_type"] + ";base64,"
+                    + base64.b64encode(image["bytes"]).decode("ascii")
+                },
+            })
     if mode == "refine" and parent_html:
         if len(parent_html.encode("utf-8")) > 350_000:
             raise ValueError("This saved prototype is too large to send for refinement.")
@@ -876,7 +1463,6 @@ async def _generate_artifact(
         else:
             user_content += "\nExisting source:\n" + parent_html
     messages.append({"role": "user", "content": user_content})
-    features = {"3d": requested_3d, "video": requested_video}
     _set_operation_stage(root, operation_id, "generating")
     live.start(operation_id, "generating", config.code_max_tokens)
     response = await chat_completion(
@@ -930,12 +1516,17 @@ async def _generate_artifact(
             "Evidence:\n- " + "\n- ".join(evidence[:12])
             + "\n\nCurrent response/source to repair:\n" + repair_context
         )
-        repair_messages = list(messages)
-        repair_messages[0] = {
-            "role": "system",
-            "content": preamble + " Apply one evidence-led repair and preserve unrelated behavior.",
-        }
-        repair_messages.append({"role": "user", "content": repair_prompt})
+        # Avoid resending parent_html alongside broken source (saves up to 350 KB of duplicate context)
+        repair_base_user = request_text if mode == "refine" else messages[1]["content"]
+        repair_messages = [
+            {
+                "role": "system",
+                "content": preamble + " Apply one evidence-led repair and preserve unrelated behavior.",
+            },
+            {"role": "user", "content": repair_base_user},
+            {"role": "assistant", "content": "I produced an initial prototype that needs evidence-led repair."},
+            {"role": "user", "content": repair_prompt},
+        ]
         live.start(operation_id, "repairing", config.code_max_tokens)
         response = await chat_completion(
             config, repair_messages, max_tokens=config.code_max_tokens, json_schema=ARTIFACT_FORMAT,
@@ -1009,10 +1600,50 @@ def _json_objects(content: str):
             yield payload
 
 
+def _extract_json_html_field(content: str) -> str | None:
+    """Decode the JSON-escaped `html` string even if another part of the JSON object is malformed."""
+    match = re.search(r'"html"\s*:\s*"', content)
+    if not match:
+        return None
+    out: list[str] = []
+    idx = match.end()
+    length = len(content)
+    escapes = {'"': '"', "\\": "\\", "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
+    while idx < length:
+        ch = content[idx]
+        if ch == '"':
+            decoded = "".join(out)
+            if re.search(r"(?is)<!doctype\s+html\b.*</html\s*>", decoded):
+                return decoded
+            return None
+        if ch == "\\" and idx + 1 < length:
+            nxt = content[idx + 1]
+            if nxt in escapes:
+                out.append(escapes[nxt])
+                idx += 2
+                continue
+            if nxt == "u" and idx + 6 <= length:
+                try:
+                    out.append(chr(int(content[idx + 2 : idx + 6], 16)))
+                    idx += 6
+                    continue
+                except ValueError:
+                    pass
+            out.append(nxt)
+            idx += 2
+            continue
+        out.append(ch)
+        idx += 1
+    return None
+
+
 def _load_report_payload(content: str) -> dict[str, Any] | None:
     for payload in _json_objects(content):
         if isinstance(payload.get("html"), str):
             return payload
+    decoded_html = _extract_json_html_field(content)
+    if decoded_html:
+        return {"html": decoded_html}
     document = re.search(r"(?is)<!doctype\s+html\b.*</html\s*>", content.strip())
     return {"html": document.group(0)} if document else None
 
@@ -1062,23 +1693,50 @@ def _parse_artifact_report(content: str) -> dict[str, Any]:
     }
 
 
-def _feature_requests(text: str, latest_instruction: str = "") -> tuple[bool, bool]:
+def _feature_requests(
+    text: str, latest_instruction: str = "", history: list[str] | None = None
+) -> tuple[bool, bool]:
     cue_3d = r"\b(?:3d|three[- ]dimensional|three d|webgl)\b"
-    cue_video = r"\b(?:background[- ]?video|video(?:\s+background|\s+backdrop)?)\b"
-    negative = r"\b(?:no|without|avoid|remove|drop|skip|omit|disable|replace|instead of|rather than|do not|don't)\b"
+    cue_3d_neg = (
+        r"\b(?:no|without|avoid|remove|drop|skip|omit|disable|zero|replace|instead of|rather than|do not|don't)\b"
+        r".{0,40}(?:3d|three[- ]dimensional|three d|webgl)\b"
+        r"|\b(?:3d|three[- ]dimensional|three d|webgl)\b.{0,30}(?:instead|rather than)"
+        r"|\b(?:css\s+3d|pure\s+dom|2d\s+only|canvas\s+2d\s+only)\b"
+    )
+    cue_video = r"\b(?:background[- ]?video|stock[- ]?video|looping[- ]?video|hero[- ]?video|video)\b"
+    cue_video_false = r"\b(?:video\s+(?:game|games|gaming|call|calls|chat|conference|editor|editing|card)|music\s+video)\b"
+    negative = r"\b(?:no|without|avoid|remove|drop|skip|omit|disable|zero|replace|instead of|rather than|do not|don't)\b"
 
-    def requested(pattern: str) -> bool:
-        baseline = bool(re.search("(?i)" + pattern, text))
-        if not latest_instruction.strip():
-            return baseline
-        escaped_negative = r"(?i)(?:" + negative + r").{0,60}" + pattern + r"|" + pattern + r".{0,40}(?:instead|rather than)"
-        if re.search(escaped_negative, latest_instruction):
+    def evaluate_3d(chunk: str) -> bool | None:
+        if not chunk.strip():
+            return None
+        if re.search("(?i)" + cue_3d_neg, chunk):
             return False
-        if re.search("(?i)" + pattern, latest_instruction):
+        if re.search("(?i)" + cue_3d, chunk):
             return True
-        return baseline
+        return None
 
-    return requested(cue_3d), requested(cue_video)
+    def evaluate_video(chunk: str) -> bool | None:
+        if not chunk.strip():
+            return None
+        cleaned = re.sub("(?i)" + cue_video_false, " ", chunk)
+        escaped_neg = r"(?i)(?:" + negative + r").{0,50}(?:" + cue_video + r"|\bvideo\b)|\bvideo\b.{0,30}(?:instead|rather than)"
+        if re.search(escaped_neg, cleaned):
+            return False
+        if re.search("(?i)" + cue_video, cleaned):
+            return True
+        return None
+
+    def resolve(evaluator) -> bool:
+        state = bool(evaluator(text))
+        steps = history if history is not None else ([latest_instruction] if latest_instruction.strip() else [])
+        for step in steps:
+            verdict = evaluator(step)
+            if verdict is not None:
+                state = verdict
+        return state
+
+    return resolve(evaluate_3d), resolve(evaluate_video)
 
 
 def _video_assets(assets: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1088,6 +1746,13 @@ def _video_assets(assets: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def _strip_video_elements(source: str) -> str:
     source = re.sub(r"(?is)<video\b[^>]*>.*?</video\s*>", "", source)
     return re.sub(r"(?is)<video\b[^>]*/\s*>", "", source)
+
+
+def _video_notice(requirements: list[dict[str, Any]]) -> str:
+    for item in requirements:
+        if item.get("request") == VIDEO_ROW_REQUEST and item.get("status") == "needs_asset":
+            return str(item.get("detail") or "This request needs a compatible video asset before it can play.")
+    return ""
 
 
 def _feature_report(
@@ -1114,11 +1779,21 @@ def _feature_report(
         desktop = checks.get("desktop") or {}
         narrow = checks.get("narrow") or {}
         uses_three = bool(re.search(r"(?i)THREE\s*\.\s*WebGLRenderer", source))
+        visuals = [(view.get("visual") or {}) for view in (desktop, narrow)]
+        blank_canvases = sum(visual.get("blank_canvases", 0) for visual in visuals)
+        fallback_seen = any(visual.get("fallback_text") for visual in visuals)
         webgl_seen = bool((desktop.get("webgl_context_count") or 0) + (narrow.get("webgl_context_count") or 0))
         if not uses_three:
             status, detail = "unsupported", "No Three.js WebGLRenderer is present in the saved source."
         elif checks.get("status") == "unavailable":
             status, detail = "implemented", "Source invokes Three.js; runtime browser evidence is unavailable."
+        elif webgl_seen and (blank_canvases or fallback_seen):
+            observed = []
+            if blank_canvases:
+                observed.append(f"{blank_canvases} blank canvas(es)")
+            if fallback_seen:
+                observed.append("fallback text")
+            status, detail = "unsupported", "A WebGL context was created but the browser checks observed " + " and ".join(observed) + "."
         elif checks.get("status") == "failed":
             status, detail = "unsupported", "The browser check failed; see the observed errors below."
         elif webgl_seen:
@@ -1146,7 +1821,7 @@ def _feature_report(
                 status, detail = "implemented", "Browser checks observed a ready video element."
             else:
                 status, detail = "unsupported", "Browser checks did not observe a ready video element."
-        requirements.append({"request": "Uploaded video playback", "status": status, "detail": detail})
+        requirements.append({"request": VIDEO_ROW_REQUEST, "status": status, "detail": detail})
     return requirements
 
 
@@ -1194,7 +1869,7 @@ def _valid_reference(media_type: str, data: bytes) -> tuple[str, str]:
         raise HTTPException(415, "The file content does not match its image type.")
     if media_type == "image/png" and (len(data) < 24 or b"IEND" not in data[-16:]):
         raise HTTPException(415, "The PNG reference is incomplete.")
-    if media_type == "image/jpeg" and (len(data) < 4 or not data.endswith(b"\xff\xd9")):
+    if media_type == "image/jpeg" and (len(data) < 4 or (b"\xff\xd9" not in data[-128:] and b"\xff\xd9" not in data[2:])):
         raise HTTPException(415, "The JPEG reference is incomplete.")
     return extension, hashlib.sha256(data).hexdigest()
 
@@ -1209,6 +1884,7 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
         app.state.data_dir = root
         app.state.generation_lock = asyncio.Semaphore(1)
         app.state.tasks = set()
+        app.state.operation_tasks = {}
         app.state.interrupted_on_start = interrupted
         yield
         tasks = list(app.state.tasks)
@@ -1220,6 +1896,12 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
     app = FastAPI(title="Possibility Studio", docs_url=None, redoc_url=None, lifespan=lifespan)
     app.state.data_dir = root
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+    from .review import register_routes
+
+    register_routes(app)
+    from .theme import register_routes as register_theme_routes
+
+    register_theme_routes(app)
 
     @app.exception_handler(RequestValidationError)
     async def safe_validation_error(request: Request, exc: RequestValidationError):
@@ -1264,6 +1946,7 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
         return {
             "ok": True,
             "interrupted_on_start": request.app.state.interrupted_on_start,
+            "browser_checks_available": importlib.util.find_spec("playwright") is not None,
         }
 
     @app.get("/api/settings")
@@ -1282,6 +1965,9 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
             "reasoning_effort": config.reasoning_effort,
             "auto_repair": config.auto_repair,
             "request_timeout": config.request_timeout,
+            "review_model": config.review_model,
+            "review_enabled": config.review_enabled,
+            "auto_improve": config.auto_improve,
             "key_configured": bool(config.api_key),
             "ready": config.ready,
             "presets": PROVIDER_PRESETS,
@@ -1293,19 +1979,83 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
         }
 
     @app.get("/api/provider-models")
-    async def provider_models(request: Request):
+    async def provider_models(request: Request, url: str = ""):
+        config = provider_settings(request.app.state.data_dir)
+        allowed = {preset["url"] for preset in PROVIDER_PRESETS if preset["url"]}
+        if config.provider_url:
+            allowed.add(config.provider_url)
+        if url not in allowed:
+            raise HTTPException(422, "Save this URL in Settings to list its models.")
+        saved_host = urlsplit(config.provider_url).hostname if config.provider_url else None
+        key = config.api_key if saved_host and urlsplit(url).hostname == saved_host else ""
         try:
-            models = await popular_openrouter_models(20)
+            models = await list_models(url, key)
         except (httpx.HTTPError, KeyError, TypeError, ValueError):
             return {"models": [], "source": "unavailable"}
-        return {"models": models, "source": "openrouter-popular"}
+        return {"models": models, "source": "provider"}
+
+    @app.post("/api/provider-models")
+    async def post_provider_models(body: ProviderModelsInput, request: Request):
+        config = provider_settings(request.app.state.data_dir)
+        normalized = normalize_provider_url(body.provider_url)
+        try:
+            validate_settings(normalized, "probe-model", body.api_key, False)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        if body.api_key:
+            key = body.api_key
+        else:
+            saved_host = urlsplit(config.provider_url).hostname if config.provider_url else None
+            key = config.api_key if saved_host and urlsplit(normalized).hostname == saved_host else ""
+        try:
+            models = await list_models(normalized, key, force_refresh=body.refresh)
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            detail = (
+                "Your API key was rejected (HTTP 401)."
+                if status == 401
+                else f"The provider returned HTTP {status} when listing models."
+            )
+            return {"models": [], "source": "unavailable", "normalized_url": normalized, "error": detail}
+        except (httpx.HTTPError, KeyError, TypeError, ValueError):
+            return {"models": [], "source": "unavailable", "normalized_url": normalized}
+        return {"models": models, "source": "provider", "normalized_url": normalized}
+
+    @app.post("/api/settings/test")
+    async def test_settings(body: TestSettingsInput, request: Request):
+        config = provider_settings(request.app.state.data_dir)
+        normalized = normalize_provider_url(body.provider_url)
+        try:
+            validate_settings(normalized, body.model, body.api_key, False)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        if body.clear_api_key:
+            key = ""
+        elif body.api_key:
+            key = body.api_key
+        else:
+            saved_host = urlsplit(config.provider_url).hostname if config.provider_url else None
+            key = config.api_key if saved_host and urlsplit(normalized).hostname == saved_host else ""
+        probe = ProviderSettings(
+            provider_url=normalized,
+            model=body.model.strip(),
+            api_key=key,
+            vision_supported=False,
+            request_timeout=min(body.request_timeout, 25),
+        )
+        try:
+            result = await test_connection(probe)
+        except ProviderError as exc:
+            raise HTTPException(502, str(exc)[:400]) from exc
+        return {**result, "normalized_url": normalized}
 
     @app.put("/api/settings")
     async def put_settings(body: SettingsInput, request: Request):
         root = request.app.state.data_dir
+        normalized_url = normalize_provider_url(body.provider_url)
         try:
             validate_settings(
-                body.provider_url,
+                normalized_url,
                 body.model,
                 body.api_key,
                 body.vision_supported,
@@ -1320,7 +2070,7 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
             db.execute(
                 "INSERT INTO settings(key,value) VALUES('provider_url',?) "
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                (body.provider_url.strip(),),
+                (normalized_url,),
             )
             db.execute(
                 "INSERT INTO settings(key,value) VALUES('model',?) "
@@ -1337,6 +2087,7 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
                 ("reasoning_effort", body.reasoning_effort),
                 ("auto_repair", "true" if body.auto_repair else "false"),
                 ("request_timeout", str(body.request_timeout)),
+                *_review_setting_rows(body),
             ):
                 db.execute(
                     "INSERT INTO settings(key,value) VALUES(?,?) "
@@ -1521,11 +2272,105 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
                 """
                 SELECT p.id,p.title,p.brief,p.created_at,p.updated_at,
                     (SELECT COUNT(*) FROM alternatives a WHERE a.project_id=p.id) AS alternative_count,
+                    (SELECT COUNT(*) FROM revisions r WHERE r.project_id=p.id) AS revision_count,
+                    (SELECT COUNT(*) FROM operations o WHERE o.project_id=p.id AND o.status IN ('queued','running')) AS active_operations,
                     (SELECT r.id FROM revisions r WHERE r.project_id=p.id ORDER BY r.created_at DESC LIMIT 1) AS latest_revision_id
                 FROM projects p ORDER BY p.updated_at DESC
                 """
             ).fetchall()
         return {"projects": [dict(row) for row in rows]}
+
+    @app.patch("/api/projects/{project_id}")
+    async def update_project(project_id: str, body: ProjectUpdateInput, request: Request):
+        root = request.app.state.data_dir
+        project = _get_project(root, project_id)
+        if not project:
+            raise HTTPException(404, "Project not found.")
+        updates: dict[str, Any] = {}
+        if body.title is not None:
+            cleaned_title = body.title.strip()[:100]
+            if not cleaned_title:
+                raise HTTPException(422, "Title cannot be empty.")
+            updates["title"] = cleaned_title
+        if body.brief is not None:
+            cleaned_brief = body.brief.strip()
+            if not cleaned_brief:
+                raise HTTPException(422, "Brief cannot be empty.")
+            updates["brief"] = cleaned_brief
+        if body.reference_intent is not None:
+            updates["reference_intent"] = body.reference_intent
+        if updates:
+            updates["updated_at"] = _now_stamp()
+            with connect(root, immediate=True) as db:
+                db.execute(
+                    "UPDATE projects SET " + ", ".join(k + "=?" for k in updates) + " WHERE id=?",
+                    (*updates.values(), project_id),
+                )
+        updated = _get_project(root, project_id) or project
+        return {
+            "id": updated["id"],
+            "title": updated["title"],
+            "brief": updated["brief"],
+            "reference_intent": updated["reference_intent"],
+            "updated_at": updated["updated_at"],
+        }
+
+    @app.delete("/api/projects/{project_id}")
+    async def delete_project(project_id: str, request: Request):
+        root = request.app.state.data_dir
+        files_to_remove: list[Path] = []
+        dirs_to_remove: list[Path] = []
+        with connect(root, immediate=True) as db:
+            project = db.execute("SELECT * FROM projects WHERE id=?", (project_id,)).fetchone()
+            if not project:
+                raise HTTPException(404, "Project not found.")
+            active = db.execute(
+                "SELECT 1 FROM operations WHERE project_id=? AND status IN ('queued','running') LIMIT 1",
+                (project_id,),
+            ).fetchone()
+            if active:
+                raise HTTPException(409, "Cancel or wait for active work on this study before deleting it.")
+            ref_paths = {project["reference_path"]} if project["reference_path"] else set()
+            for r in db.execute("SELECT reference_path FROM revisions WHERE project_id=?", (project_id,)).fetchall():
+                if r["reference_path"]:
+                    ref_paths.add(r["reference_path"])
+            for r in db.execute("SELECT path FROM assets WHERE project_id=?", (project_id,)).fetchall():
+                if r["path"]:
+                    ref_paths.add(r["path"])
+            for rel in ref_paths:
+                candidate = (root / rel).resolve()
+                if candidate.is_relative_to(root.resolve()):
+                    files_to_remove.append(candidate)
+            for r in db.execute(
+                "SELECT id FROM reviews WHERE revision_id IN (SELECT id FROM revisions WHERE project_id=?)",
+                (project_id,),
+            ).fetchall():
+                dirs_to_remove.append((root / "reviews" / r["id"]).resolve())
+            for r in db.execute("SELECT id FROM skills WHERE project_id=?", (project_id,)).fetchall():
+                dirs_to_remove.append((root / "skills" / r["id"]).resolve())
+            db.execute(
+                "DELETE FROM reviews WHERE revision_id IN (SELECT id FROM revisions WHERE project_id=?)",
+                (project_id,),
+            )
+            db.execute(
+                "DELETE FROM alternative_criteria WHERE alternative_id IN (SELECT id FROM alternatives WHERE project_id=?)",
+                (project_id,),
+            )
+            db.execute("DELETE FROM skills WHERE project_id=?", (project_id,))
+            db.execute("DELETE FROM revisions WHERE project_id=?", (project_id,))
+            db.execute("DELETE FROM operations WHERE project_id=?", (project_id,))
+            db.execute("DELETE FROM alternatives WHERE project_id=?", (project_id,))
+            db.execute("DELETE FROM assets WHERE project_id=?", (project_id,))
+            db.execute("DELETE FROM projects WHERE id=?", (project_id,))
+        for path in files_to_remove:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        for folder in dirs_to_remove:
+            if folder.is_relative_to(root.resolve()):
+                shutil.rmtree(folder, ignore_errors=True)
+        return {"deleted": True, "id": project_id}
 
     @app.get("/api/projects/{project_id}")
     async def get_project(project_id: str, request: Request):
@@ -1665,6 +2510,12 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
             "_reference": _reference_snapshot(project_record or {}),
             "_assets": asset_snapshot(root, project_id),
         }
+        palette = None
+        if body.palette is not None:
+            palette = _clean_palette(body.palette)
+            if not palette:
+                raise HTTPException(422, "The edited palette needs 4 to 6 named hex colors.")
+            request_data["palette"] = palette
         fingerprint = _fingerprint(project_id, "prototype", request_data)
         op_id = str(uuid.uuid4())
         alt_id = str(uuid.uuid4())
@@ -1704,7 +2555,7 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
             db.execute(
                 "INSERT INTO alternatives(id,project_id,direction_json,status,created_at) "
                 "VALUES(?,?,?,'generating',?)",
-                (alt_id, project_id, json_dump(direction), _now_stamp()),
+                (alt_id, project_id, json_dump({**direction, "palette": palette} if palette else direction), _now_stamp()),
             )
             operation_id, duplicate = _create_operation(
                 db,
@@ -1837,6 +2688,7 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
             "instruction": instruction,
             "targets": [item.model_dump() for item in body.targets],
             "_reference": _reference_snapshot(revision),
+            "screenshot": body.screenshot,
             "_assets": asset_snapshot(root, revision["project_id"]),
         }
         fingerprint = _fingerprint(revision["project_id"], "refine", request_data)
@@ -1860,6 +2712,134 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
             _launch(request.app, operation_id)
         return {"operation_id": operation_id, "status": "existing" if duplicate else "queued"}
 
+    @app.post("/api/revisions/{revision_id}/skill", status_code=202)
+    async def create_skill(
+        revision_id: str,
+        body: SkillInput,
+        request: Request,
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ):
+        root = request.app.state.data_dir
+        revision = _get_revision(root, revision_id)
+        if not revision:
+            raise HTTPException(404, "Revision not found.")
+        key = _validate_idempotency_key(idempotency_key)
+        request_data = {
+            "revision_id": revision_id,
+            "include_reference": body.include_reference,
+            "include_screenshot": body.include_screenshot,
+            "include_lineage": body.include_lineage,
+            "focus": body.focus.strip(),
+        }
+        fingerprint = _fingerprint(revision["project_id"], "skill", request_data)
+        with connect(root, immediate=True) as db:
+            operation_id, duplicate = _create_operation(
+                db,
+                operation_id=str(uuid.uuid4()),
+                idempotency_key=key,
+                fingerprint=fingerprint,
+                project_id=revision["project_id"],
+                alternative_id=None,
+                kind="skill",
+                request_data=request_data,
+            )
+        if not duplicate:
+            _launch(request.app, operation_id)
+        return {"operation_id": operation_id, "status": "existing" if duplicate else "queued"}
+
+    def _get_skill(root: Path, skill_id: str) -> dict[str, Any]:
+        with connect(root) as db:
+            row = db.execute("SELECT * FROM skills WHERE id = ?", (skill_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Skill not found.")
+        return dict(row)
+
+    @app.get("/api/skills/{skill_id}")
+    async def get_skill(skill_id: str, request: Request):
+        skill = _get_skill(request.app.state.data_dir, skill_id)
+        files = json_load(skill["files_json"]) or {}
+        sizes = [{"path": "SKILL.md", "size": len(skill["skill_md"].encode("utf-8"))}]
+        for path, entry in files.items():
+            if entry["kind"] == "text":
+                size = len(entry["text"].encode("utf-8"))
+            else:
+                try:
+                    size = (request.app.state.data_dir / entry["path"]).stat().st_size
+                except OSError:
+                    size = 0
+            sizes.append({"path": path, "size": size})
+        return {
+            "id": skill["id"],
+            "revision_id": skill["revision_id"],
+            "parent_skill_id": skill["parent_skill_id"],
+            "name": skill["name"],
+            "skill_md": skill["skill_md"],
+            "files": sizes,
+            "options": json_load(skill["options_json"]) or {},
+            "model": skill["model"],
+            "created_at": skill["created_at"],
+        }
+
+    @app.get("/api/revisions/{revision_id}/skills")
+    async def list_revision_skills(revision_id: str, request: Request):
+        root = request.app.state.data_dir
+        if not _get_revision(root, revision_id):
+            raise HTTPException(404, "Revision not found.")
+        with connect(root) as db:
+            rows = db.execute(
+                "SELECT id,name,created_at,parent_skill_id FROM skills WHERE revision_id=? "
+                "ORDER BY created_at DESC,id",
+                (revision_id,),
+            ).fetchall()
+        return {"skills": [dict(row) for row in rows]}
+
+    @app.get("/api/skills/{skill_id}/bundle")
+    async def download_skill_bundle(skill_id: str, request: Request):
+        root = request.app.state.data_dir
+        skill = _get_skill(root, skill_id)
+        try:
+            archive = skill_tools.build_zip(
+                root, skill["name"], skill["skill_md"], json_load(skill["files_json"]) or {}
+            )
+        except (OSError, ValueError):
+            raise HTTPException(409, "A saved bundle file is missing or invalid.")
+        return Response(
+            archive,
+            media_type="application/zip",
+            headers={
+                "Content-Disposition": 'attachment; filename="' + skill["name"] + '.zip"',
+                "Cache-Control": "no-store",
+            },
+        )
+
+    @app.post("/api/skills/{skill_id}/edit")
+    async def edit_skill(skill_id: str, body: SkillEditInput, request: Request):
+        root = request.app.state.data_dir
+        skill = _get_skill(root, skill_id)
+        if not body.skill_md.startswith("---\nname: "):
+            raise HTTPException(422, "SKILL.md must start with the name frontmatter.")
+        config = provider_settings(root)
+        if skill_tools.has_secret(body.skill_md, _skill_secret_markers(root, config)):
+            raise HTTPException(422, skill_tools.SECRET_MESSAGE)
+        revision = _get_revision(root, skill["revision_id"])
+        if revision and skill_tools.leaks_source(body.skill_md, revision["source_html"]):
+            raise HTTPException(422, skill_tools.LEAK_MESSAGE)
+        new_id = str(uuid.uuid4())
+        with connect(root, immediate=True) as db:
+            db.execute(
+                """
+                INSERT INTO skills (
+                    id, project_id, revision_id, parent_skill_id, operation_id, name, skill_md,
+                    files_json, options_json, model, created_at
+                ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    new_id, skill["project_id"], skill["revision_id"], skill_id, skill["name"],
+                    body.skill_md, skill["files_json"], skill["options_json"], skill["model"], _now_stamp(),
+                ),
+            )
+        return {"skill_id": new_id}
+
     @app.get("/api/operations/{operation_id}")
     async def get_operation(operation_id: str, request: Request):
         with connect(request.app.state.data_dir) as db:
@@ -1868,9 +2848,53 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
             raise HTTPException(404, "Operation not found.")
         return _operation_public(row)
 
+    @app.post("/api/operations/{operation_id}/cancel")
+    async def cancel_operation(operation_id: str, request: Request):
+        root = request.app.state.data_dir
+        with connect(root, immediate=True) as db:
+            row = db.execute("SELECT * FROM operations WHERE id=?", (operation_id,)).fetchone()
+            if not row:
+                raise HTTPException(404, "Operation not found.")
+            if row["status"] not in {"queued", "running"}:
+                return _operation_public(row)
+            db.execute(
+                "UPDATE operations SET status='interrupted', stage=NULL, error=?, updated_at=? WHERE id=?",
+                ("Cancelled by user.", _now_stamp(), operation_id),
+            )
+            if row["alternative_id"]:
+                has_revisions = db.execute(
+                    "SELECT 1 FROM revisions WHERE alternative_id = ? LIMIT 1",
+                    (row["alternative_id"],),
+                ).fetchone()
+                db.execute(
+                    "UPDATE alternatives SET status = ? WHERE id = ?",
+                    ("ready" if has_revisions else "failed", row["alternative_id"]),
+                )
+            updated = db.execute("SELECT * FROM operations WHERE id=?", (operation_id,)).fetchone()
+        task = request.app.state.operation_tasks.get(operation_id)
+        if task and not task.done():
+            task.cancel()
+        live.finish(operation_id)
+        return _operation_public(updated)
+
     @app.get("/api/operations/{operation_id}/draft")
     async def get_operation_draft(operation_id: str, serial: int = 0, offset: int = Query(0, ge=0)):
         return JSONResponse(live.draft(operation_id, serial, offset), headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/operations/{operation_id}/thinking")
+    async def get_operation_thinking(operation_id: str, serial: int = 0, offset: int = Query(0, ge=0)):
+        return JSONResponse(live.thinking(operation_id, serial, offset), headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/operations/{operation_id}/cards")
+    async def get_operation_cards(operation_id: str):
+        found = live.cards(operation_id)
+        cards = []
+        for raw_card in found["cards"]:
+            try:
+                cards.append(_clean_direction(raw_card))
+            except ProviderError:
+                continue
+        return JSONResponse({"active": found["active"], "cards": cards}, headers={"Cache-Control": "no-store"})
 
     @app.get("/api/operations/{operation_id}/partial")
     async def get_operation_partial(operation_id: str, request: Request):
@@ -1965,7 +2989,7 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
             revision["source_html"],
             revision_assets,
             vendor_path=STATIC_DIR / "vendor" / "studio-three.js",
-            needs_asset=any(item.get("status") == "needs_asset" for item in requirements),
+            needs_asset=_video_notice(requirements),
         )
         html = preview_html(html)
         return HTMLResponse(
@@ -1979,26 +3003,204 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
 
     @app.get("/api/revisions/{revision_id}/export")
     async def export_revision(revision_id: str, request: Request):
-        revision = _get_revision(request.app.state.data_dir, revision_id)
+        root = request.app.state.data_dir
+        revision = _get_revision(root, revision_id)
         if not revision:
             raise HTTPException(404, "Revision not found.")
-        revision_assets = json_load(revision["assets_json"]) or []
-        requirements = json_load(revision["requirements_json"]) or []
-        html = render_assets(
-            request.app.state.data_dir,
-            revision["source_html"],
-            revision_assets,
-            vendor_path=STATIC_DIR / "vendor" / "studio-three.js",
-            needs_asset=any(item.get("status") == "needs_asset" for item in requirements),
-        )
+        html = _export_document(root, revision)
+        direction = json_load(_alternative_direction(root, revision["alternative_id"])) or {}
+        project = _get_project(root, revision["project_id"]) or {}
+        slug = skill_tools.slugify(str(direction.get("title") or project.get("title") or "")) or "possibility"
+        version_num = len(_revision_lineage(root, revision))
+        filename = f"{slug}-v{version_num}.html"
         return Response(
             html,
             media_type="text/html",
             headers={
-                "Content-Disposition": 'attachment; filename="possibility-' + revision_id + '.html"',
+                "Content-Disposition": f'attachment; filename="{filename}"',
                 "Cache-Control": "no-store",
                 "Content-Security-Policy": PREVIEW_CSP,
             },
+        )
+
+    @app.get("/api/revisions/{revision_id}/handoff-options")
+    async def handoff_options(revision_id: str, request: Request):
+        root = request.app.state.data_dir
+        revision = _get_revision(root, revision_id)
+        if not revision:
+            raise HTTPException(404, "Revision not found.")
+        lineage = _revision_lineage(root, revision)
+        marks = ",".join("?" for _ in lineage)
+        with connect(root) as db:
+            rows = db.execute(
+                "SELECT id,name,revision_id,created_at FROM skills WHERE revision_id IN (" + marks + ") "
+                "ORDER BY created_at DESC,id",
+                [item["id"] for item in lineage],
+            ).fetchall()
+        return {
+            "skills": [dict(row) for row in rows],
+            "has_reference": bool(revision["reference_path"]),
+            "versions": len(lineage),
+        }
+
+    @app.get("/api/revisions/{revision_id}/handoff")
+    async def handoff_revision(
+        revision_id: str,
+        request: Request,
+        history: bool = True,
+        versions: bool = False,
+        reference: bool = False,
+        skill_id: str | None = None,
+    ):
+        root = request.app.state.data_dir
+        revision = _get_revision(root, revision_id)
+        project = _get_project(root, revision["project_id"]) if revision else None
+        if not revision or not project:
+            raise HTTPException(404, "Revision not found.")
+        lineage = _revision_lineage(root, revision)
+        skill = None
+        if skill_id is not None:
+            skill = _get_skill(root, skill_id)
+            if skill["revision_id"] not in {item["id"] for item in lineage}:
+                raise HTTPException(404, "Skill not found.")
+        config = provider_settings(root)
+        markers = _skill_secret_markers(root, config)
+        direction = json_load(_alternative_direction(root, revision["alternative_id"])) or {}
+        title = str(direction.get("title") or "").strip() or project["title"]
+        if skill_tools.has_secret(title, markers):
+            title = handoff_tools.REMOVED
+        slug = skill_tools.slugify(title) or "studio-project"
+        try:
+            plain = {"index.html": _export_document(root, revision)}
+            blobs: dict[str, bytes] = {}
+            assets = json_load(revision["assets_json"]) or []
+            for item in assets:
+                file_path = root / item["path"]
+                if not file_path.resolve().is_relative_to(root.resolve()):
+                    raise ValueError("The saved asset path is invalid.")
+                blobs["assets/" + handoff_tools.safe_asset_name(item)] = file_path.read_bytes()
+            if versions:
+                for number, item in enumerate(lineage, 1):
+                    plain["versions/v" + str(number).zfill(2) + ".html"] = _export_document(root, item)
+            reference_name = None
+            if reference and _reference_data(root, revision):
+                reference_name = "reference/reference" + IMAGE_TYPES[revision["reference_type"]][0]
+                blobs[reference_name] = (root / revision["reference_path"]).read_bytes()
+            skill_files: dict[str, bytes] = {}
+            if skill:
+                skill_files = skill_tools.bundle_files(
+                    root, skill["skill_md"], json_load(skill["files_json"]) or {}
+                )
+        except (OSError, ValueError):
+            raise HTTPException(409, "A saved file is missing or invalid.")
+        for path, data in skill_files.items():
+            blobs["skills/" + skill["name"] + "/" + path] = data
+        blobs["scripts/check_page.py"] = (
+            Path(__file__).parent / "skill_files" / "check_page.py"
+        ).read_bytes()
+        if assets:
+            plain["assets/manifest.json"] = handoff_tools.manifest_json(assets)
+        entries = [
+            ("index.html", "The runnable page. Open it in a browser."),
+            ("AGENTS.md", "This file."),
+        ]
+        if assets:
+            entries.append(("assets/", "Uploaded files the page uses, with manifest.json."))
+        if history:
+            entries += [("docs/brief.md", "The brief and the chosen direction."), ("docs/history.md", "Every version with its checks.")]
+        if versions:
+            entries.append(("versions/", "The page at each version, oldest first."))
+        if reference_name:
+            entries.append(("reference/", "The reference image."))
+        if skill:
+            entries.append(("skills/" + skill["name"] + "/", "A skill for making new pieces in this style."))
+        entries += [("scripts/check_page.py", "Checks the page in Chromium."), ("project.json", "Project metadata.")]
+        version_rows = [
+            {
+                "number": number,
+                "created_at": item["created_at"],
+                "instruction": item["instruction"] or "",
+                "model": item["model"],
+                "requirements": json_load(item["requirements_json"]) or [],
+                "assumptions": json_load(item["assumptions_json"]) or [],
+                "checks": json_load(item["checks_json"]) or {},
+            }
+            for number, item in enumerate(lineage, 1)
+        ]
+        final = version_rows[-1]
+        docs = {
+            "AGENTS.md": handoff_tools.render_agents_md(
+                project={**project, "title": title},
+                direction=direction,
+                revision=final,
+                versions=version_rows,
+                analysis=skill_tools.analyze_source(revision["source_html"]),
+                files=[path + ": " + purpose for path, purpose in entries],
+                history=history,
+                skill_name=skill["name"] if skill else None,
+                suggestions=json_load(revision["suggestions_json"]) or [],
+            )
+        }
+        if history:
+            docs["docs/brief.md"] = handoff_tools.render_brief_md(project, direction)
+            docs["docs/history.md"] = handoff_tools.render_history_md(version_rows)
+        plain["project.json"] = json.dumps(
+            {
+                "title": title,
+                "slug": slug,
+                "revision_id": revision["id"],
+                "version": len(lineage),
+                "created_at": revision["created_at"],
+                "model": revision["model"],
+                "direction_id": direction.get("id"),
+                "exported_by": "possibility-studio",
+                "includes": {
+                    "history": history,
+                    "versions": versions,
+                    "reference": reference_name is not None,
+                    "skill": skill is not None,
+                },
+            },
+            indent=2,
+        ) + "\n"
+        try:
+            archive = handoff_tools.build_handoff(slug, docs, plain, blobs, markers, config.api_key)
+        except ValueError:
+            raise HTTPException(500, handoff_tools.SECRET_MESSAGE)
+        return Response(
+            archive,
+            media_type="application/zip",
+            headers={
+                "Content-Disposition": 'attachment; filename="' + slug + '-project.zip"',
+                "Cache-Control": "no-store",
+            },
+        )
+
+    @app.post("/api/enhance")
+    async def enhance(body: EnhanceInput, request: Request):
+        root = request.app.state.data_dir
+        config = provider_settings(root)
+        if not config.ready:
+            raise HTTPException(409, "No provider is configured. Open Provider settings, choose a provider and model, then try again.")
+        text = body.text.strip()
+        if not text:
+            raise HTTPException(422, "Add some text to enhance.")
+        context = ""
+        if body.mode == "edit" and body.revision_id:
+            revision = _get_revision(root, body.revision_id)
+            if not revision:
+                raise HTTPException(404, "That version was not found.")
+            direction = json_load(_alternative_direction(root, revision["alternative_id"])) or {}
+            project = _get_project(root, revision["project_id"]) or {}
+            instructions = [item["instruction"] for item in _revision_lineage(root, revision)]
+            context = enhance_tools.grounding(
+                direction, revision["source_html"], instructions, brief=str(project.get("brief", ""))
+            )
+        messages = enhance_tools.build_messages(body.mode, body.level, text, context)
+        return StreamingResponse(
+            enhance_tools.stream(config, messages),
+            media_type="application/x-ndjson",
+            headers={"Cache-Control": "no-store"},
         )
 
     return app

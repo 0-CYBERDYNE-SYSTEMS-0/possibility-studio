@@ -28,6 +28,7 @@ def connect(root: Path, *, immediate: bool = False) -> Iterator[sqlite3.Connecti
     connection = sqlite3.connect(database_path(root), timeout=30)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
+    connection.execute("PRAGMA busy_timeout = 30000")
     if immediate:
         connection.execute("BEGIN IMMEDIATE")
     try:
@@ -43,6 +44,11 @@ def connect(root: Path, *, immediate: bool = False) -> Iterator[sqlite3.Connecti
 def init_db(root: Path) -> None:
     root.mkdir(parents=True, exist_ok=True)
     with connect(root) as db:
+        try:
+            db.execute("PRAGMA journal_mode = WAL")
+            db.execute("PRAGMA synchronous = NORMAL")
+        except sqlite3.OperationalError:
+            pass
         db.executescript(
             """
             CREATE TABLE IF NOT EXISTS settings (
@@ -125,6 +131,48 @@ def init_db(root: Path) -> None:
             );
             CREATE INDEX IF NOT EXISTS asset_project_created
                 ON assets(project_id, created_at DESC);
+            CREATE TABLE IF NOT EXISTS skills (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES projects(id),
+                revision_id TEXT NOT NULL REFERENCES revisions(id),
+                parent_skill_id TEXT REFERENCES skills(id),
+                operation_id TEXT REFERENCES operations(id),
+                name TEXT NOT NULL,
+                skill_md TEXT NOT NULL,
+                files_json TEXT NOT NULL,
+                options_json TEXT NOT NULL,
+                model TEXT,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS skill_revision_created
+                ON skills(revision_id, created_at DESC);
+            CREATE TABLE IF NOT EXISTS reviews (
+                id TEXT PRIMARY KEY,
+                revision_id TEXT NOT NULL REFERENCES revisions(id),
+                alternative_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                error TEXT,
+                model TEXT,
+                score REAL,
+                verdict TEXT,
+                summary TEXT,
+                criteria_json TEXT,
+                craft_json TEXT,
+                improvements_json TEXT,
+                metrics_json TEXT,
+                shots_json TEXT,
+                adjusted_json TEXT,
+                auto_improve_operation_id TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS review_revision_created
+                ON reviews(revision_id, created_at DESC);
+            CREATE TABLE IF NOT EXISTS alternative_criteria (
+                alternative_id TEXT PRIMARY KEY,
+                criteria_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
             """
         )
         operation_columns = {
@@ -180,6 +228,16 @@ def mark_unfinished_interrupted(root: Path) -> int:
                 suggestions_error = 'The server restarted before the suggestions finished.'
             WHERE suggestions_status = 'pending'
             """
+        )
+        db.execute(
+            """
+            UPDATE reviews
+            SET status = 'failed',
+                error = 'The studio restarted before the review finished.',
+                updated_at = ?
+            WHERE status IN ('pending', 'running')
+            """,
+            (stamp,),
         )
         return cursor.rowcount
 

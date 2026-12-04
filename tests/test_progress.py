@@ -76,6 +76,21 @@ def test_snapshot_counts_tokens_and_reasoning():
     progress.finish("snap")
 
 
+def test_thinking_keeps_reasoning_text_apart_from_the_draft():
+    progress.start("think", "generating", 1000)
+    record = progress.recorder("think")
+    record("Plan the hero ", reasoning=True)
+    record('{"html":"<p>')
+    record("then the log.", reasoning=True)
+    first = progress.thinking("think", 0, 0)
+    assert first["text"] == "Plan the hero then the log." and first["active"] is True
+    assert progress.thinking("think", first["serial"], 14)["text"] == "then the log."
+    assert progress.draft("think", first["serial"], 0)["text"] == "<p>"
+    assert progress.snapshot("think")["reasoning_chunks"] == 2
+    progress.finish("think")
+    assert progress.thinking("think", 0, 0)["active"] is False
+
+
 def test_stream_collects_content_and_reports_deltas(monkeypatch):
     seen: list[tuple[str, bool]] = []
 
@@ -92,7 +107,7 @@ def test_stream_collects_content_and_reports_deltas(monkeypatch):
         )
     )
     assert result["content"] == "Hello"
-    assert seen == [("Hel", False), ("", True), ("lo", False)]
+    assert seen == [("Hel", False), ("think", True), ("lo", False)]
 
 
 def test_stream_keeps_partial_text_when_the_output_limit_is_hit(monkeypatch):
@@ -134,3 +149,64 @@ def test_stream_retries_without_json_schema_after_a_rejection(monkeypatch):
         chat_completion(config(), [{"role": "user", "content": "x"}], max_tokens=10, json_schema=schema, on_delta=lambda *a, **k: None)
     )
     assert result["content"] == "ok" and calls == [True, False]
+
+
+def test_stream_stops_runaway_reasoning_and_retries_once_with_short_reasoning(monkeypatch):
+    sent: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        if len(sent) == 1:
+            body = sse(*[delta("", reasoning="loop " * 20) for _ in range(30)], delta("never read"))
+        else:
+            body = sse(delta("", reasoning="plan"), delta("answer"), delta("", "stop"))
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body)
+
+    patch_client(monkeypatch, handler)
+    settings = ProviderSettings(URL, "model", "key", False, reasoning_effort="high")
+    messages = [{"role": "system", "content": "Build."}, {"role": "user", "content": "x"}]
+    result = asyncio.run(chat_completion(settings, messages, max_tokens=200, on_delta=lambda *a, **k: None))
+    assert result["content"] == "answer"
+    assert sent[0]["reasoning_effort"] == "high" and sent[1]["reasoning_effort"] == "low"
+    assert sent[1]["messages"][0]["content"].startswith("Build. Reason briefly")
+    assert messages[0]["content"] == "Build."
+
+
+def test_stream_fails_clearly_when_reasoning_runs_away_twice(monkeypatch):
+    calls: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        body = sse(*[delta("", reasoning_content="loop " * 20) for _ in range(30)], delta("late"))
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body)
+
+    patch_client(monkeypatch, handler)
+    with pytest.raises(ProviderError) as caught:
+        asyncio.run(chat_completion(config(), [{"role": "user", "content": "x"}], max_tokens=200, on_delta=lambda *a, **k: None))
+    assert len(calls) == 2
+    assert "without starting the answer" in str(caught.value) and caught.value.partial is None
+
+
+def test_output_limit_with_no_answer_names_reasoning(monkeypatch):
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = sse(delta("", reasoning="short"), delta("", "length"))
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body)
+
+    patch_client(monkeypatch, handler)
+    with pytest.raises(ProviderError) as caught:
+        asyncio.run(chat_completion(config(), [{"role": "user", "content": "x"}], max_tokens=10, on_delta=lambda *a, **k: None))
+    assert "on reasoning" in str(caught.value) and "Raise the output tokens" not in str(caught.value)
+
+
+def test_reasoning_limit_is_capped_at_32k_tokens(monkeypatch):
+    calls: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        body = sse(*[delta("", reasoning="x" * 4000) for _ in range(33)], delta("late"))
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body)
+
+    patch_client(monkeypatch, handler)
+    with pytest.raises(ProviderError) as caught:
+        asyncio.run(chat_completion(config(), [{"role": "user", "content": "x"}], max_tokens=128000, on_delta=lambda *a, **k: None))
+    assert "about 32000 tokens" in str(caught.value) and len(calls) == 2
