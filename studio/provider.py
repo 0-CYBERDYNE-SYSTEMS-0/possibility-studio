@@ -21,9 +21,18 @@ class ProviderError(Exception):
 
 
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+OPENAI_URL = "https://api.openai.com/v1/chat/completions"
+GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+DEEPSEEK_URL = "https://api.deepseek.com/v1/chat/completions"
+XAI_URL = "https://api.x.ai/v1/chat/completions"
+GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+MISTRAL_URL = "https://api.mistral.ai/v1/chat/completions"
+TOGETHER_URL = "https://api.together.xyz/v1/chat/completions"
 OPENCODE_GO_URL = "https://opencode.ai/inference/go/openai/v1/chat/completions"
 COMMAND_CODE_URL = "https://api.commandcode.ai/provider/v1/chat/completions"
 CLINE_PASS_URL = "https://api.cline.bot/api/v1/chat/completions"
+OLLAMA_URL = "http://localhost:11434/v1/chat/completions"
+LMSTUDIO_URL = "http://localhost:1234/v1/chat/completions"
 OPENCODE_SESSION = uuid.uuid4().hex
 MODELS_TTL_SECONDS = 3600
 _models_cache: dict[tuple[str, str], tuple[float, list[dict]]] = {}
@@ -38,6 +47,48 @@ PROVIDER_PRESETS = (
             "z-ai/glm-5.3-flash",
             "deepseek/deepseek-v4.1-flash",
         ],
+    },
+    {
+        "id": "openai",
+        "label": "OpenAI",
+        "url": OPENAI_URL,
+        "models": ["gpt-5", "gpt-5-mini", "gpt-4.1", "o4-mini"],
+    },
+    {
+        "id": "gemini",
+        "label": "Google Gemini",
+        "url": GEMINI_URL,
+        "models": ["gemini-2.5-pro", "gemini-2.5-flash"],
+    },
+    {
+        "id": "deepseek",
+        "label": "DeepSeek",
+        "url": DEEPSEEK_URL,
+        "models": ["deepseek-chat", "deepseek-reasoner"],
+    },
+    {
+        "id": "xai",
+        "label": "xAI (Grok)",
+        "url": XAI_URL,
+        "models": ["grok-4", "grok-3-mini"],
+    },
+    {
+        "id": "groq",
+        "label": "Groq",
+        "url": GROQ_URL,
+        "models": ["llama-3.3-70b-versatile", "qwen/qwen3-32b"],
+    },
+    {
+        "id": "mistral",
+        "label": "Mistral",
+        "url": MISTRAL_URL,
+        "models": ["mistral-large-latest", "codestral-latest"],
+    },
+    {
+        "id": "together",
+        "label": "Together AI",
+        "url": TOGETHER_URL,
+        "models": [],
     },
     {
         "id": "opencode-go",
@@ -76,6 +127,18 @@ PROVIDER_PRESETS = (
             "cline-pass/qwen3.7-max",
         ],
     },
+    {
+        "id": "ollama",
+        "label": "Ollama (Local)",
+        "url": OLLAMA_URL,
+        "models": [],
+    },
+    {
+        "id": "lm-studio",
+        "label": "LM Studio (Local)",
+        "url": LMSTUDIO_URL,
+        "models": [],
+    },
     {"id": "custom", "label": "Custom endpoint", "url": "", "models": []},
 )
 
@@ -108,6 +171,34 @@ def _env_optional_bool(name: str) -> bool | None:
     if value is None:
         return None
     return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def normalize_provider_url(value: str) -> str:
+    """Turn a pasted OpenAI-compatible base URL into its chat-completions endpoint when unambiguous."""
+    cleaned = value.strip()
+    if not cleaned:
+        return ""
+    try:
+        parsed = urlsplit(cleaned)
+    except ValueError:
+        return cleaned
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+    ):
+        return cleaned
+    path = parsed.path.rstrip("/")
+    if path.endswith("/chat/completions"):
+        return cleaned.rstrip("/")
+    if path == "":
+        return cleaned.rstrip("/") + "/v1/chat/completions"
+    if path.endswith(("/v1", "/v1beta/openai", "/openai", "/api/v1", "/provider/v1")):
+        return cleaned.rstrip("/") + "/chat/completions"
+    return cleaned
 
 
 def _valid_url(value: str) -> bool:
@@ -235,12 +326,51 @@ def _completion_parts(payload) -> tuple[object, object]:
         raise ProviderError("The provider response did not contain a chat message.") from exc
 
 
+def _http_error_message(status: int, body: bytes | str = "", api_key: str = "") -> str:
+    """Build a bounded, actionable provider HTTP error message without ever leaking secrets."""
+    hints = {
+        401: "Check your API key in Provider settings.",
+        402: "Insufficient credits or billing required on this provider account.",
+        403: "Your key may lack access to this model or endpoint.",
+        404: "Check the endpoint URL and model ID in Provider settings.",
+        429: "Rate limit reached. Wait a moment and retry, or choose another model.",
+    }
+    hint = hints.get(status, "Retry in a moment." if status >= 500 else "")
+    detail = ""
+    if body:
+        text = body.decode("utf-8", errors="ignore") if isinstance(body, (bytes, bytearray)) else str(body)
+        try:
+            parsed = json.loads(text)
+            err = parsed.get("error") if isinstance(parsed, dict) else None
+            if isinstance(err, dict) and isinstance(err.get("message"), str):
+                detail = err["message"]
+            elif isinstance(err, str):
+                detail = err
+            elif isinstance(parsed, dict) and isinstance(parsed.get("message"), str):
+                detail = parsed["message"]
+        except ValueError:
+            pass
+    if detail:
+        detail = " ".join(detail.split())
+        if api_key and len(api_key) >= 6:
+            detail = detail.replace(api_key, "[redacted]")
+        detail = detail[:200].rstrip(".")
+    base = f"The provider returned HTTP {status}."
+    parts = [base]
+    if detail:
+        parts.append(detail + ".")
+    if hint:
+        parts.append(hint)
+    return " ".join(parts)
+
+
 async def _post_stream(
     config: ProviderSettings, headers: dict, payload: dict, on_delta, reasoning_limit: int | None = None
-) -> tuple[int, object, object]:
+) -> tuple[int, object, object, bytes]:
     pieces: list[str] = []
     finish_reason = None
     reasoning_chars = 0
+    in_think_tag = False
 
     def partial() -> str | None:
         text = "".join(pieces)
@@ -252,7 +382,7 @@ async def _post_stream(
                 "POST", config.provider_url, headers=headers, json=dict(payload, stream=True)
             ) as response:
                 if response.status_code >= 400:
-                    return response.status_code, "", None
+                    return response.status_code, "", None, await response.aread()
                 if "text/event-stream" not in response.headers.get("content-type", ""):
                     try:
                         content, finish_reason = _completion_parts(json.loads(await response.aread()))
@@ -260,7 +390,7 @@ async def _post_stream(
                         raise ProviderError("The provider returned a response that was not JSON.") from exc
                     if isinstance(content, str):
                         on_delta(content)
-                    return response.status_code, content, finish_reason
+                    return response.status_code, content, finish_reason, b""
                 async for line in response.aiter_lines():
                     if not line.startswith("data:"):
                         continue
@@ -277,16 +407,37 @@ async def _post_stream(
                     delta = choices[0].get("delta") or {}
                     piece = delta.get("content")
                     if isinstance(piece, str) and piece:
-                        pieces.append(piece)
-                        on_delta(piece)
-                    elif delta.get("reasoning_content") or delta.get("reasoning"):
+                        if "<think>" in piece:
+                            in_think_tag = True
+                        if in_think_tag:
+                            on_delta(piece, reasoning=True)
+                            reasoning_chars += len(piece)
+                            if "</think>" in piece:
+                                in_think_tag = False
+                                after = piece.split("</think>", 1)[1]
+                                if after:
+                                    pieces.append(after)
+                                    on_delta(after)
+                            elif reasoning_limit and not pieces and reasoning_chars // 4 > reasoning_limit:
+                                return 200, "", REASONING_LIMIT, b""
+                        else:
+                            pieces.append(piece)
+                            on_delta(piece)
+                    else:
                         thought = delta.get("reasoning_content") or delta.get("reasoning")
-                        on_delta(thought if isinstance(thought, str) else "", reasoning=True)
-                        if isinstance(thought, str):
-                            reasoning_chars += len(thought)
-                        # Stop a reply that reasons past its limit without starting the answer.
-                        if reasoning_limit and not pieces and reasoning_chars // 4 > reasoning_limit:
-                            return 200, "", REASONING_LIMIT
+                        if not thought and isinstance(delta.get("reasoning_details"), list):
+                            thought = "".join(
+                                str(item.get("text") or item.get("summary") or "")
+                                for item in delta["reasoning_details"]
+                                if isinstance(item, dict)
+                            )
+                        if thought:
+                            on_delta(thought if isinstance(thought, str) else "", reasoning=True)
+                            if isinstance(thought, str):
+                                reasoning_chars += len(thought)
+                            # Stop a reply that reasons past its limit without starting the answer.
+                            if reasoning_limit and not pieces and reasoning_chars // 4 > reasoning_limit:
+                                return 200, "", REASONING_LIMIT, b""
                     if choices[0].get("finish_reason"):
                         finish_reason = choices[0]["finish_reason"]
     except httpx.TimeoutException as exc:
@@ -297,7 +448,7 @@ async def _post_stream(
         ) from exc
     except httpx.RequestError as exc:
         raise ProviderError("The provider connection dropped before the reply finished.", partial()) from exc
-    return 200, "".join(pieces), finish_reason
+    return 200, "".join(pieces), finish_reason, b""
 
 
 REASONING_LIMIT = "reasoning_limit"
@@ -347,20 +498,29 @@ async def chat_completion(
         }
     if on_delta:
         limit = min(max_tokens // 2, REASONING_CAP)
-        status, content, finish_reason = await _post_stream(config, headers, payload, on_delta, limit)
+        status, content, finish_reason, err_body = await _post_stream(config, headers, payload, on_delta, limit)
         if json_schema and status in {400, 404, 422}:
-            payload.pop("response_format")
-            status, content, finish_reason = await _post_stream(config, headers, payload, on_delta, limit)
+            payload.pop("response_format", None)
+            status, content, finish_reason, err_body = await _post_stream(config, headers, payload, on_delta, limit)
+        if status in {400, 422} and "temperature" in payload:
+            err_lower = err_body.decode("utf-8", errors="ignore").lower()
+            if "temperature" in err_lower or "reasoning" in err_lower:
+                payload.pop("temperature", None)
+                if "reasoning" in err_lower:
+                    payload.pop("reasoning", None)
+                    payload.pop("reasoning_effort", None)
+                status, content, finish_reason, err_body = await _post_stream(config, headers, payload, on_delta, limit)
         if finish_reason == REASONING_LIMIT:
             payload["messages"] = _with_short_reasoning(messages)
-            if config.reasoning_effort and config.reasoning_effort != "low":
-                if "reasoning" in payload:
+            host = (urlsplit(config.provider_url).hostname or "").lower()
+            if config.reasoning_effort != "low":
+                if host == "openrouter.ai" or host.endswith(".openrouter.ai"):
                     payload["reasoning"] = {"effort": "low"}
                 else:
                     payload["reasoning_effort"] = "low"
-            status, content, finish_reason = await _post_stream(config, headers, payload, on_delta, limit)
+            status, content, finish_reason, err_body = await _post_stream(config, headers, payload, on_delta, limit)
         if status >= 400:
-            raise ProviderError("The provider returned HTTP " + str(status) + ".")
+            raise ProviderError(_http_error_message(status, err_body, config.api_key))
         if finish_reason == REASONING_LIMIT:
             raise ProviderError(
                 "The model reasoned for about " + str(limit) + " tokens without starting the answer,"
@@ -369,10 +529,18 @@ async def chat_completion(
     else:
         response = await _post(config, headers, payload)
         if json_schema and response.status_code in {400, 404, 422}:
-            payload.pop("response_format")
+            payload.pop("response_format", None)
             response = await _post(config, headers, payload)
+        if response.status_code in {400, 422} and "temperature" in payload:
+            err_lower = response.text.lower()
+            if "temperature" in err_lower or "reasoning" in err_lower:
+                payload.pop("temperature", None)
+                if "reasoning" in err_lower:
+                    payload.pop("reasoning", None)
+                    payload.pop("reasoning_effort", None)
+                response = await _post(config, headers, payload)
         if response.status_code >= 400:
-            raise ProviderError("The provider returned HTTP " + str(response.status_code) + ".")
+            raise ProviderError(_http_error_message(response.status_code, response.content, config.api_key))
         try:
             payload = response.json()
         except ValueError as exc:
@@ -411,28 +579,69 @@ def models_url(chat_url: str) -> str:
     return chat_url[: -len("/chat/completions")] + "/models"
 
 
-async def list_models(chat_url: str, api_key: str = "") -> list[dict]:
+async def list_models(chat_url: str, api_key: str = "", *, force_refresh: bool = False) -> list[dict]:
     """Every chat model the provider lists, cached for an hour per URL and key."""
-    cached = _models_cache.get((chat_url, api_key))
-    if cached and time.monotonic() - cached[0] < MODELS_TTL_SECONDS:
-        return cached[1]
+    if not force_refresh:
+        cached = _models_cache.get((chat_url, api_key))
+        if cached and time.monotonic() - cached[0] < MODELS_TTL_SECONDS:
+            return cached[1]
     url = models_url(chat_url)
     headers = {"Authorization": "Bearer " + api_key} if api_key else {}
-    params = {"sort": "most-popular"} if urlsplit(url).hostname == "openrouter.ai" else None
+    host = (urlsplit(url).hostname or "").lower()
+    if host == "opencode.ai":
+        headers["x-opencode-session"] = OPENCODE_SESSION
+        headers["User-Agent"] = "possibility-studio"
+    params = {"sort": "most-popular"} if host == "openrouter.ai" else None
     async with httpx.AsyncClient(timeout=15) as client:
         response = await client.get(url, headers=headers, params=params)
     response.raise_for_status()
+    raw_body = response.json()
+    items = (
+        raw_body.get("data")
+        if isinstance(raw_body, dict) and isinstance(raw_body.get("data"), list)
+        else raw_body.get("models")
+        if isinstance(raw_body, dict) and isinstance(raw_body.get("models"), list)
+        else raw_body
+        if isinstance(raw_body, list)
+        else []
+    )
     models = []
-    for item in response.json()["data"]:
+    for item in items:
         if not isinstance(item, dict) or not isinstance(item.get("id"), str):
             continue
-        if "type" in item and item["type"] != "chat":
+        if "type" in item and item["type"] not in {"chat", "model", "llm"}:
             continue
         endpoints = item.get("supported_endpoints")
         if isinstance(endpoints, list) and "/chat/completions" not in endpoints:
             continue
         name = item.get("name")
-        models.append({"id": item["id"], "name": name if isinstance(name, str) else ""})
+        entry: dict = {"id": item["id"], "name": name if isinstance(name, str) else ""}
+        arch = item.get("architecture")
+        modalities = arch.get("input_modalities") if isinstance(arch, dict) else None
+        if isinstance(modalities, list) and "image" in modalities:
+            entry["vision"] = True
+        models.append(entry)
     _models_cache[(chat_url, api_key)] = (time.monotonic(), models)
     return models
+
+
+async def test_connection(config: ProviderSettings) -> dict:
+    """Verify URL, API key, and model with a minimal chat completion."""
+    probe = ProviderSettings(
+        provider_url=config.provider_url,
+        model=config.model,
+        api_key=config.api_key,
+        vision_supported=config.vision_supported,
+        code_max_tokens=config.code_max_tokens,
+        reasoning_effort="",
+        auto_repair=config.auto_repair,
+        request_timeout=min(config.request_timeout, 25),
+    )
+    started = time.monotonic()
+    await chat_completion(
+        probe,
+        [{"role": "user", "content": "Reply with OK."}],
+        max_tokens=16,
+    )
+    return {"ok": True, "model": config.model, "latency_ms": round((time.monotonic() - started) * 1000)}
 

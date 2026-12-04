@@ -3,9 +3,11 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import importlib.util
 import json
 import os
 import re
+import shutil
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -35,9 +37,12 @@ from .checks import browser_check, capture_views, screenshot_page
 from .provider import (
     PROVIDER_PRESETS,
     ProviderError,
+    ProviderSettings,
     chat_completion,
     list_models,
+    normalize_provider_url,
     settings as provider_settings,
+    test_connection,
     validate_settings,
 )
 from . import enhance as enhance_tools
@@ -163,6 +168,26 @@ class ProjectInput(BaseModel):
     reference_intent: Literal["inspire", "reconstruct"] = "inspire"
 
 
+class ProjectUpdateInput(BaseModel):
+    title: str | None = Field(default=None, max_length=100)
+    brief: str | None = Field(default=None, max_length=MAX_BRIEF_LENGTH)
+    reference_intent: Literal["inspire", "reconstruct"] | None = None
+
+
+class ProviderModelsInput(BaseModel):
+    provider_url: str = Field(max_length=1000)
+    api_key: str | None = Field(default=None, max_length=4096)
+    refresh: bool = False
+
+
+class TestSettingsInput(BaseModel):
+    provider_url: str = Field(max_length=1000)
+    model: str = Field(max_length=200)
+    api_key: str | None = Field(default=None, max_length=4096)
+    clear_api_key: bool = False
+    request_timeout: int = Field(default=30, ge=5, le=3600)
+
+
 class DirectionsInput(BaseModel):
     steer: str = Field(default="", max_length=MAX_STEER_LENGTH)
 
@@ -260,8 +285,9 @@ def _response_headers(response: Response) -> None:
         response.headers["Content-Security-Policy"] = (
             "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
             "img-src 'self' data: blob:; connect-src 'self'; frame-src 'self'; "
-            "object-src 'none'; base-uri 'self'; form-action 'self'"
+            "object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
         )
+        response.headers["X-Frame-Options"] = "DENY"
 
 
 def _now_stamp() -> str:
@@ -396,7 +422,14 @@ def _create_operation(
 def _launch(app: FastAPI, operation_id: str) -> None:
     task = asyncio.create_task(_run_operation(app, operation_id))
     app.state.tasks.add(task)
-    task.add_done_callback(app.state.tasks.discard)
+    app.state.operation_tasks[operation_id] = task
+
+    def cleanup(done_task: asyncio.Task) -> None:
+        app.state.tasks.discard(done_task)
+        if app.state.operation_tasks.get(operation_id) is done_task:
+            app.state.operation_tasks.pop(operation_id, None)
+
+    task.add_done_callback(cleanup)
 
 
 async def _run_operation(app: FastAPI, operation_id: str) -> None:
@@ -1837,7 +1870,7 @@ def _valid_reference(media_type: str, data: bytes) -> tuple[str, str]:
         raise HTTPException(415, "The file content does not match its image type.")
     if media_type == "image/png" and (len(data) < 24 or b"IEND" not in data[-16:]):
         raise HTTPException(415, "The PNG reference is incomplete.")
-    if media_type == "image/jpeg" and (len(data) < 4 or not data.endswith(b"\xff\xd9")):
+    if media_type == "image/jpeg" and (len(data) < 4 or (b"\xff\xd9" not in data[-128:] and b"\xff\xd9" not in data[2:])):
         raise HTTPException(415, "The JPEG reference is incomplete.")
     return extension, hashlib.sha256(data).hexdigest()
 
@@ -1852,6 +1885,7 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
         app.state.data_dir = root
         app.state.generation_lock = asyncio.Semaphore(1)
         app.state.tasks = set()
+        app.state.operation_tasks = {}
         app.state.interrupted_on_start = interrupted
         yield
         tasks = list(app.state.tasks)
@@ -1913,6 +1947,7 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
         return {
             "ok": True,
             "interrupted_on_start": request.app.state.interrupted_on_start,
+            "browser_checks_available": importlib.util.find_spec("playwright") is not None,
         }
 
     @app.get("/api/settings")
@@ -1960,12 +1995,68 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
             return {"models": [], "source": "unavailable"}
         return {"models": models, "source": "provider"}
 
+    @app.post("/api/provider-models")
+    async def post_provider_models(body: ProviderModelsInput, request: Request):
+        config = provider_settings(request.app.state.data_dir)
+        normalized = normalize_provider_url(body.provider_url)
+        try:
+            validate_settings(normalized, "probe-model", body.api_key, False)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        if body.api_key:
+            key = body.api_key
+        else:
+            saved_host = urlsplit(config.provider_url).hostname if config.provider_url else None
+            key = config.api_key if saved_host and urlsplit(normalized).hostname == saved_host else ""
+        try:
+            models = await list_models(normalized, key, force_refresh=body.refresh)
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            detail = (
+                "Your API key was rejected (HTTP 401)."
+                if status == 401
+                else f"The provider returned HTTP {status} when listing models."
+            )
+            return {"models": [], "source": "unavailable", "normalized_url": normalized, "error": detail}
+        except (httpx.HTTPError, KeyError, TypeError, ValueError):
+            return {"models": [], "source": "unavailable", "normalized_url": normalized}
+        return {"models": models, "source": "provider", "normalized_url": normalized}
+
+    @app.post("/api/settings/test")
+    async def test_settings(body: TestSettingsInput, request: Request):
+        config = provider_settings(request.app.state.data_dir)
+        normalized = normalize_provider_url(body.provider_url)
+        try:
+            validate_settings(normalized, body.model, body.api_key, False)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        if body.clear_api_key:
+            key = ""
+        elif body.api_key:
+            key = body.api_key
+        else:
+            saved_host = urlsplit(config.provider_url).hostname if config.provider_url else None
+            key = config.api_key if saved_host and urlsplit(normalized).hostname == saved_host else ""
+        probe = ProviderSettings(
+            provider_url=normalized,
+            model=body.model.strip(),
+            api_key=key,
+            vision_supported=False,
+            request_timeout=min(body.request_timeout, 25),
+        )
+        try:
+            result = await test_connection(probe)
+        except ProviderError as exc:
+            raise HTTPException(502, str(exc)[:400]) from exc
+        return {**result, "normalized_url": normalized}
+
     @app.put("/api/settings")
     async def put_settings(body: SettingsInput, request: Request):
         root = request.app.state.data_dir
+        normalized_url = normalize_provider_url(body.provider_url)
         try:
             validate_settings(
-                body.provider_url,
+                normalized_url,
                 body.model,
                 body.api_key,
                 body.vision_supported,
@@ -1980,7 +2071,7 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
             db.execute(
                 "INSERT INTO settings(key,value) VALUES('provider_url',?) "
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                (body.provider_url.strip(),),
+                (normalized_url,),
             )
             db.execute(
                 "INSERT INTO settings(key,value) VALUES('model',?) "
@@ -2182,11 +2273,105 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
                 """
                 SELECT p.id,p.title,p.brief,p.created_at,p.updated_at,
                     (SELECT COUNT(*) FROM alternatives a WHERE a.project_id=p.id) AS alternative_count,
+                    (SELECT COUNT(*) FROM revisions r WHERE r.project_id=p.id) AS revision_count,
+                    (SELECT COUNT(*) FROM operations o WHERE o.project_id=p.id AND o.status IN ('queued','running')) AS active_operations,
                     (SELECT r.id FROM revisions r WHERE r.project_id=p.id ORDER BY r.created_at DESC LIMIT 1) AS latest_revision_id
                 FROM projects p ORDER BY p.updated_at DESC
                 """
             ).fetchall()
         return {"projects": [dict(row) for row in rows]}
+
+    @app.patch("/api/projects/{project_id}")
+    async def update_project(project_id: str, body: ProjectUpdateInput, request: Request):
+        root = request.app.state.data_dir
+        project = _get_project(root, project_id)
+        if not project:
+            raise HTTPException(404, "Project not found.")
+        updates: dict[str, Any] = {}
+        if body.title is not None:
+            cleaned_title = body.title.strip()[:100]
+            if not cleaned_title:
+                raise HTTPException(422, "Title cannot be empty.")
+            updates["title"] = cleaned_title
+        if body.brief is not None:
+            cleaned_brief = body.brief.strip()
+            if not cleaned_brief:
+                raise HTTPException(422, "Brief cannot be empty.")
+            updates["brief"] = cleaned_brief
+        if body.reference_intent is not None:
+            updates["reference_intent"] = body.reference_intent
+        if updates:
+            updates["updated_at"] = _now_stamp()
+            with connect(root, immediate=True) as db:
+                db.execute(
+                    "UPDATE projects SET " + ", ".join(k + "=?" for k in updates) + " WHERE id=?",
+                    (*updates.values(), project_id),
+                )
+        updated = _get_project(root, project_id) or project
+        return {
+            "id": updated["id"],
+            "title": updated["title"],
+            "brief": updated["brief"],
+            "reference_intent": updated["reference_intent"],
+            "updated_at": updated["updated_at"],
+        }
+
+    @app.delete("/api/projects/{project_id}")
+    async def delete_project(project_id: str, request: Request):
+        root = request.app.state.data_dir
+        files_to_remove: list[Path] = []
+        dirs_to_remove: list[Path] = []
+        with connect(root, immediate=True) as db:
+            project = db.execute("SELECT * FROM projects WHERE id=?", (project_id,)).fetchone()
+            if not project:
+                raise HTTPException(404, "Project not found.")
+            active = db.execute(
+                "SELECT 1 FROM operations WHERE project_id=? AND status IN ('queued','running') LIMIT 1",
+                (project_id,),
+            ).fetchone()
+            if active:
+                raise HTTPException(409, "Cancel or wait for active work on this study before deleting it.")
+            ref_paths = {project["reference_path"]} if project["reference_path"] else set()
+            for r in db.execute("SELECT reference_path FROM revisions WHERE project_id=?", (project_id,)).fetchall():
+                if r["reference_path"]:
+                    ref_paths.add(r["reference_path"])
+            for r in db.execute("SELECT path FROM assets WHERE project_id=?", (project_id,)).fetchall():
+                if r["path"]:
+                    ref_paths.add(r["path"])
+            for rel in ref_paths:
+                candidate = (root / rel).resolve()
+                if candidate.is_relative_to(root.resolve()):
+                    files_to_remove.append(candidate)
+            for r in db.execute(
+                "SELECT id FROM reviews WHERE revision_id IN (SELECT id FROM revisions WHERE project_id=?)",
+                (project_id,),
+            ).fetchall():
+                dirs_to_remove.append((root / "reviews" / r["id"]).resolve())
+            for r in db.execute("SELECT id FROM skills WHERE project_id=?", (project_id,)).fetchall():
+                dirs_to_remove.append((root / "skills" / r["id"]).resolve())
+            db.execute(
+                "DELETE FROM reviews WHERE revision_id IN (SELECT id FROM revisions WHERE project_id=?)",
+                (project_id,),
+            )
+            db.execute(
+                "DELETE FROM alternative_criteria WHERE alternative_id IN (SELECT id FROM alternatives WHERE project_id=?)",
+                (project_id,),
+            )
+            db.execute("DELETE FROM skills WHERE project_id=?", (project_id,))
+            db.execute("DELETE FROM revisions WHERE project_id=?", (project_id,))
+            db.execute("DELETE FROM operations WHERE project_id=?", (project_id,))
+            db.execute("DELETE FROM alternatives WHERE project_id=?", (project_id,))
+            db.execute("DELETE FROM assets WHERE project_id=?", (project_id,))
+            db.execute("DELETE FROM projects WHERE id=?", (project_id,))
+        for path in files_to_remove:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        for folder in dirs_to_remove:
+            if folder.is_relative_to(root.resolve()):
+                shutil.rmtree(folder, ignore_errors=True)
+        return {"deleted": True, "id": project_id}
 
     @app.get("/api/projects/{project_id}")
     async def get_project(project_id: str, request: Request):
@@ -2664,6 +2849,35 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
             raise HTTPException(404, "Operation not found.")
         return _operation_public(row)
 
+    @app.post("/api/operations/{operation_id}/cancel")
+    async def cancel_operation(operation_id: str, request: Request):
+        root = request.app.state.data_dir
+        with connect(root, immediate=True) as db:
+            row = db.execute("SELECT * FROM operations WHERE id=?", (operation_id,)).fetchone()
+            if not row:
+                raise HTTPException(404, "Operation not found.")
+            if row["status"] not in {"queued", "running"}:
+                return _operation_public(row)
+            db.execute(
+                "UPDATE operations SET status='interrupted', stage=NULL, error=?, updated_at=? WHERE id=?",
+                ("Cancelled by user.", _now_stamp(), operation_id),
+            )
+            if row["alternative_id"]:
+                has_revisions = db.execute(
+                    "SELECT 1 FROM revisions WHERE alternative_id = ? LIMIT 1",
+                    (row["alternative_id"],),
+                ).fetchone()
+                db.execute(
+                    "UPDATE alternatives SET status = ? WHERE id = ?",
+                    ("ready" if has_revisions else "failed", row["alternative_id"]),
+                )
+            updated = db.execute("SELECT * FROM operations WHERE id=?", (operation_id,)).fetchone()
+        task = request.app.state.operation_tasks.get(operation_id)
+        if task and not task.done():
+            task.cancel()
+        live.finish(operation_id)
+        return _operation_public(updated)
+
     @app.get("/api/operations/{operation_id}/draft")
     async def get_operation_draft(operation_id: str, serial: int = 0, offset: int = Query(0, ge=0)):
         return JSONResponse(live.draft(operation_id, serial, offset), headers={"Cache-Control": "no-store"})
@@ -2790,15 +3004,21 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
 
     @app.get("/api/revisions/{revision_id}/export")
     async def export_revision(revision_id: str, request: Request):
-        revision = _get_revision(request.app.state.data_dir, revision_id)
+        root = request.app.state.data_dir
+        revision = _get_revision(root, revision_id)
         if not revision:
             raise HTTPException(404, "Revision not found.")
-        html = _export_document(request.app.state.data_dir, revision)
+        html = _export_document(root, revision)
+        direction = json_load(_alternative_direction(root, revision["alternative_id"])) or {}
+        project = _get_project(root, revision["project_id"]) or {}
+        slug = skill_tools.slugify(str(direction.get("title") or project.get("title") or "")) or "possibility"
+        version_num = len(_revision_lineage(root, revision))
+        filename = f"{slug}-v{version_num}.html"
         return Response(
             html,
             media_type="text/html",
             headers={
-                "Content-Disposition": 'attachment; filename="possibility-' + revision_id + '.html"',
+                "Content-Disposition": f'attachment; filename="{filename}"',
                 "Cache-Control": "no-store",
                 "Content-Security-Policy": PREVIEW_CSP,
             },

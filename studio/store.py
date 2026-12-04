@@ -28,6 +28,7 @@ def connect(root: Path, *, immediate: bool = False) -> Iterator[sqlite3.Connecti
     connection = sqlite3.connect(database_path(root), timeout=30)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
+    connection.execute("PRAGMA busy_timeout = 30000")
     if immediate:
         connection.execute("BEGIN IMMEDIATE")
     try:
@@ -43,6 +44,11 @@ def connect(root: Path, *, immediate: bool = False) -> Iterator[sqlite3.Connecti
 def init_db(root: Path) -> None:
     root.mkdir(parents=True, exist_ok=True)
     with connect(root) as db:
+        try:
+            db.execute("PRAGMA journal_mode = WAL")
+            db.execute("PRAGMA synchronous = NORMAL")
+        except sqlite3.OperationalError:
+            pass
         db.executescript(
             """
             CREATE TABLE IF NOT EXISTS settings (
