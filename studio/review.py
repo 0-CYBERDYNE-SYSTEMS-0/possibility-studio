@@ -43,6 +43,11 @@ REVIEW_FORMAT = {
                     "required": ["text", "source"],
                 },
             },
+            "criteria_superseded": {
+                "type": "array",
+                "maxItems": 8,
+                "items": {"type": "string", "maxLength": 200},
+            },
             "verdicts": {
                 "type": "array",
                 "items": {
@@ -74,7 +79,7 @@ REVIEW_FORMAT = {
             },
             "improvements": {
                 "type": "array",
-                "minItems": 1,
+                "minItems": 0,
                 "maxItems": 5,
                 "items": {
                     "type": "object",
@@ -91,35 +96,47 @@ REVIEW_FORMAT = {
             "score": {"type": "number", "minimum": 0, "maximum": 10},
             "verdict": {"type": "string", "enum": ["ship", "improve", "broken"]},
         },
-        "required": ["criteria_added", "verdicts", "craft", "improvements", "summary", "score", "verdict"],
+        "required": [
+            "criteria_added", "criteria_superseded", "verdicts", "craft", "improvements", "summary", "score", "verdict"
+        ],
     },
 }
 
 REVIEW_PROMPT = (
-    "You are an independent, strict senior design reviewer with exceptional taste. You did not build this "
-    "prototype. Judge only what is visible in the attached screenshots plus the observed browser facts. "
+    "You are an independent, strict senior design reviewer with exceptional, genre-fluent taste. You did not "
+    "build this prototype, and you have no fixed house style: judge this piece by the highest standards of its "
+    "own world, genre, and medium — whether a serene editorial page, an exhilarating arcade game, a tactile "
+    "3D physical object, a dense creative instrument, or a bold expressive artwork. "
+    "Judge only what is visible in the attached screenshots plus the observed browser facts. "
     "Never trust claims made in the brief or the edit history about what exists. "
     "If there are no success criteria yet, write 4 to 8 checkable success criteria from the brief and the "
-    "chosen direction. Each must be observable on screen or after one interaction. Also add one criterion "
-    "for each edit instruction that no existing criterion already covers. Return only new criteria in "
-    "criteria_added, each with source brief, direction or edit. "
-    "Give a verdict for every criterion, existing and new, using the exact criterion text. Use pass, partial, "
-    "fail or unclear, with concrete visual evidence and where on screen it appears. "
-    "Rate craft for typography, composition, color, detail, motion and polish from 1 to 5. 5 means it would be "
-    "featured in a top design annual. 3 means competent but generic. 1 means broken or careless. "
-    "Also judge: the swap test (if another project's name could replace this one and nothing breaks, it is generic), "
-    "one dominant element and a clear hierarchy, restraint (could one thing be removed to improve it), and generic "
-    "tells such as identical icon cards, three equal columns, nested cards, gradient text, decorative glass, fake "
-    "dashboards or invented statistics. Score motion only when the brief, the direction or an edit instruction asks "
-    "for it. Otherwise judge stillness and finish. "
-    "Rank improvements by visual impact. Each is a scoped, concrete edit instruction that names visible parts. "
-    "Use component names when you can tell which part you mean. "
-    "Be strict. Verdict ship only if every criterion passes and craft averages at least 4. "
-    "Verdict broken if the main subject is missing, blank, replaced by a fallback, or errors block use. "
-    "Otherwise verdict improve. Score the whole result from 0 to 10. "
+    "chosen direction. Every criterion MUST be verifiable from static desktop/narrow screenshots or a single "
+    "visible interaction — never write criteria that require observing continuous 60fps animation or "
+    "prefers-reduced-motion unless a capture shows them. Also add one criterion for each meaningful user edit "
+    "instruction that no existing criterion already covers. If a later user edit explicitly supersedes or "
+    "replaces an earlier criterion, list the exact superseded criterion text in criteria_superseded so criteria "
+    "never contradict each other. Return only new criteria in criteria_added, each with source brief, direction "
+    "or edit. "
+    "Give a verdict for every active criterion (existing minus superseded, plus new), using the exact criterion "
+    "text. Use pass, partial, fail or unclear, with concrete visual evidence and where on screen it appears. "
+    "Rate craft for typography, composition, color, detail, motion and polish from 1 to 5. 5 means masterwork "
+    "craft for this exact brief and genre. 3 means competent but generic. 1 means broken or careless. "
+    "Judge: the swap test (if another project's name could replace this one and nothing breaks, it is generic), "
+    "clear medium-appropriate hierarchy, intentionality and authenticity to the subject's world, and absence of "
+    "unmotivated generic tells (such as cookie-cutter icon cards, filler stats, gratuitous glass, or stock "
+    "gradient text) unless the brief genuinely earns them. "
+    "For the motion dimension: NEVER penalize a prototype merely because static screenshots cannot prove "
+    "continuous animation. When an interaction or pointer capture is attached, judge visible state response and "
+    "staging; otherwise judge spatial readiness, interactive affordances, stillness, and visual poise. "
+    "Rank improvements by visual impact (0 to 5 items; may be empty only when verdict is ship). Each is a "
+    "scoped, concrete edit instruction that names visible parts. Use component names when you can tell which "
+    "part you mean. "
+    "Be strict and fair. Verdict ship only if every active criterion passes and craft averages at least 4. "
+    "Verdict broken if the main subject is missing, blank, severely cropped, replaced by a fallback, or errors "
+    "block use. Otherwise verdict improve. Score the whole result from 0 to 10. "
     "Write the summary in two to four complete sentences. "
-    "Return only one JSON object with the keys criteria_added, verdicts, craft, improvements, summary, "
-    "score and verdict."
+    "Return only one JSON object with the keys criteria_added, criteria_superseded, verdicts, craft, "
+    "improvements, summary, score and verdict."
 )
 
 
@@ -143,7 +160,15 @@ class ImproveInput(BaseModel):
 
 
 def normalize(text: str) -> str:
-    return " ".join(text.lower().split()).strip(" .")
+    cleaned = (
+        text.replace("\u2018", "'")
+        .replace("\u2019", "'")
+        .replace("\u201c", '"')
+        .replace("\u201d", '"')
+        .replace("\u2013", "-")
+        .replace("\u2014", "-")
+    )
+    return " ".join(cleaned.lower().split()).strip(" .")
 
 
 def criterion_id(text: str) -> str:
@@ -183,16 +208,24 @@ def save_criteria(root: Path, alternative_id: str, criteria: list[dict]) -> None
 
 
 
-def merge_review_criteria(root: Path, alternative_id: str, existing: list[dict], reviewed: list[dict]) -> None:
-    """Add newly suggested criteria without restoring an outdated snapshot."""
+def merge_review_criteria(
+    root: Path,
+    alternative_id: str,
+    existing: list[dict],
+    reviewed: list[dict],
+    superseded_ids: set[str] | None = None,
+) -> None:
+    """Add newly suggested criteria and retire superseded ones without clobbering concurrent user edits."""
     old_ids = {item["id"] for item in existing}
+    retired = superseded_ids or set()
     additions = [item for item in reviewed if item["id"] not in old_ids]
     with connect(root, immediate=True) as db:
         row = db.execute(
             "SELECT criteria_json FROM alternative_criteria WHERE alternative_id = ?", (alternative_id,)
         ).fetchone()
         current = json_load(row["criteria_json"]) if row else []
-        merged = clean_criteria([*current, *additions])
+        kept = [item for item in current if item.get("id") not in retired]
+        merged = clean_criteria([*kept, *additions])
         db.execute(
             "INSERT INTO alternative_criteria(alternative_id, criteria_json, updated_at) VALUES(?,?,?) "
             "ON CONFLICT(alternative_id) DO UPDATE SET criteria_json=excluded.criteria_json, "
@@ -251,12 +284,19 @@ def parse_review(raw: str, existing: list[dict], revision_id: str) -> dict:
     payload = next((o for o in core._json_objects(raw) if isinstance(o.get("verdicts"), list)), None)
     if payload is None:
         raise ProviderError("The reviewer did not return verdicts.", raw)
+    superseded_keys = {
+        normalize(item)
+        for item in (payload.get("criteria_superseded") or [])
+        if isinstance(item, str) and item.strip()
+    }
+    superseded_ids = {c["id"] for c in existing if normalize(c["text"]) in superseded_keys}
+    active_existing = [c for c in existing if c["id"] not in superseded_ids]
     added = []
     for item in payload.get("criteria_added") or []:
         if isinstance(item, dict) and isinstance(item.get("text"), str):
             source = item.get("source") if item.get("source") in CRITERION_SOURCES else "brief"
             added.append({"text": item["text"], "source": source, "origin_revision_id": revision_id})
-    criteria = clean_criteria([*existing, *added])
+    criteria = clean_criteria([*active_existing, *added])
     verdicts = {}
     for item in payload["verdicts"]:
         if isinstance(item, dict) and isinstance(item.get("criterion"), str):
@@ -289,15 +329,16 @@ def parse_review(raw: str, existing: list[dict], revision_id: str) -> dict:
                 and item["title"].strip() and item["change"].strip():
             impact = item.get("impact") if item.get("impact") in ("high", "medium", "low") else "medium"
             improvements.append({"title": item["title"].strip()[:80], "change": item["change"].strip()[:400], "impact": impact})
-    if not improvements:
-        raise ProviderError("The reviewer gave no improvements.", raw)
     score = payload.get("score")
     if isinstance(score, bool) or not isinstance(score, (int, float)):
         raise ProviderError("The reviewer did not give a score.", raw)
     if payload.get("verdict") not in ("ship", "improve", "broken"):
         raise ProviderError("The reviewer gave an invalid verdict.", raw)
+    if not improvements and payload.get("verdict") != "ship":
+        raise ProviderError("The reviewer gave no improvements.", raw)
     return {
         "criteria": criteria,
+        "superseded_ids": superseded_ids,
         "verdicts": merged,
         "craft": [craft[name] for name in DIMENSIONS],
         "improvements": improvements[:5],
@@ -350,6 +391,7 @@ async def _capture(async_playwright, source: str, out_dir: Path) -> list[dict]:
                 await page.wait_for_timeout(1200)
                 await save(page, label)
                 if width == 1280:
+                    clicked_one = False
                     buttons = page.locator("button:visible")
                     for index in range(min(await buttons.count(), 12)):
                         button = buttons.nth(index)
@@ -362,9 +404,26 @@ async def _capture(async_playwright, source: str, out_dir: Path) -> list[dict]:
                                     await button.evaluate("element => element.click()")
                                 await page.wait_for_timeout(700)
                                 await save(page, 'After clicking "' + text[:60] + '"')
+                                clicked_one = True
                             except Exception:
                                 pass
                             break
+                    # If no button was clicked, probe interactive pointer movement over a canvas or hero
+                    if not clicked_one:
+                        try:
+                            canvas = page.locator("canvas:visible").first
+                            box = await canvas.bounding_box() if await canvas.count() else None
+                            if box and box["width"] > 40 and box["height"] > 40:
+                                cx = box["x"] + box["width"] * 0.5
+                                cy = box["y"] + box["height"] * 0.5
+                                await page.mouse.move(cx, cy)
+                                await page.mouse.down()
+                                await page.mouse.move(cx + min(140, box["width"] * 0.25), cy - 30, steps=6)
+                                await page.mouse.up()
+                                await page.wait_for_timeout(500)
+                                await save(page, "After pointer interaction on canvas")
+                        except Exception:
+                            pass
                 await context.close()
         finally:
             try:
@@ -401,7 +460,11 @@ def build_messages(
         "v" + str(index + 1) + ": " + item["instruction"]
         for index, item in enumerate(lineage) if item.get("instruction")
     ]
-    chosen = {key: direction.get(key) for key in ("title", "thesis", "axis", "palette", "type") if direction.get(key)}
+    chosen = {
+        key: direction.get(key)
+        for key in ("title", "thesis", "axis", "signature", "techniques", "palette", "type")
+        if direction.get(key)
+    }
     text = (
         "Brief: " + project["brief"] + "\n"
         + "Reference intent: " + (project.get("reference_intent") or "(none)") + "\n"
@@ -508,7 +571,7 @@ async def _run_review(app: FastAPI, review_id: str, auto: bool) -> None:
             return
         config = provider_settings(root)
         _set_review(root, review_id, status="running", model=config.review_model or config.model)
-        if not config.vision_supported:
+        if not (config.vision_supported or config.review_model):
             raise ValueError(VISION_ERROR)
         if not config.ready:
             raise ProviderError("No provider is configured.")
@@ -538,10 +601,17 @@ async def _run_review(app: FastAPI, review_id: str, auto: bool) -> None:
             messages,
             max_tokens=min(config.code_max_tokens, 16000),
             json_schema=REVIEW_FORMAT,
+            on_delta=lambda _text, reasoning=False: None,
         )
         result = parse_review(response["content"], existing, revision["id"])
         adjusted = apply_overrides(result, checks)
-        merge_review_criteria(root, revision["alternative_id"], existing, result["criteria"])
+        merge_review_criteria(
+            root,
+            revision["alternative_id"],
+            existing,
+            result["criteria"],
+            result.get("superseded_ids"),
+        )
         improve_id = None
         if auto and config.auto_improve and result["verdict"] in ("improve", "broken") \
                 and not _produced_by_improve(root, revision):
@@ -596,7 +666,7 @@ def launch_review(app: FastAPI, revision_id: str, *, auto: bool) -> str:
 
 def launch_after_publish(app: FastAPI, revision_id: str) -> None:
     config = provider_settings(app.state.data_dir)
-    if config.review_enabled and config.vision_supported:
+    if config.review_enabled and (config.vision_supported or config.review_model):
         launch_review(app, revision_id, auto=True)
 
 

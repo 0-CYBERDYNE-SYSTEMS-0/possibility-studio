@@ -138,8 +138,8 @@ SUGGESTIONS_FORMAT = {
                     "type": "object",
                     "properties": {
                         "kind": {"type": "string", "enum": list(SUGGESTION_KINDS)},
-                        "title": {"type": "string"},
-                        "change": {"type": "string"},
+                        "title": {"type": "string", "maxLength": 80},
+                        "change": {"type": "string", "maxLength": 600},
                     },
                     "required": ["kind", "title", "change"],
                     "additionalProperties": False,
@@ -502,10 +502,31 @@ async def _run_operation(app: FastAPI, operation_id: str) -> None:
                 )
                 instruction = request_data["instruction"]
                 targets = request_data.get("targets") or []
+                lineage = _revision_lineage(root, parent)
+                prior_instructions = [
+                    item["instruction"].strip()
+                    for item in lineage
+                    if item.get("instruction") and item["instruction"].strip()
+                ]
+                parent_checks = json_load(parent["checks_json"]) or {}
+                narrow_obs = parent_checks.get("narrow") or {}
+                wants_narrow = bool(
+                    request_data.get("_improve_from_review")
+                    or narrow_obs.get("horizontal_overflow")
+                    or (narrow_obs.get("visual") or {}).get("blank_canvases")
+                    or re.search(r"(?i)\b(mobile|phone|narrow|responsive|small screen|viewport|portrait|stack)\b", instruction)
+                )
                 view_images: list[dict] | None = None
                 view_error: str | None = None
                 if request_data.get("screenshot", True) and config.vision_supported:
-                    view_images, view_error = await capture_views(_export_document(root, parent), targets)
+                    doc = _export_document(root, parent)
+                    if wants_narrow:
+                        try:
+                            view_images, view_error = await capture_views(doc, targets, include_narrow=True)
+                        except TypeError:
+                            view_images, view_error = await capture_views(doc, targets)
+                    else:
+                        view_images, view_error = await capture_views(doc, targets)
                 outcome, model_name = await _generate_artifact(
                     root,
                     config,
@@ -515,6 +536,7 @@ async def _run_operation(app: FastAPI, operation_id: str) -> None:
                     mode="refine",
                     targets=targets,
                     parent_html=parent["source_html"],
+                    prior_instructions=prior_instructions,
                     view_images=view_images,
                     view_error=view_error,
                     assets=request_data.get("_assets") or asset_snapshot(root, project_id),
@@ -570,9 +592,13 @@ async def _run_operation(app: FastAPI, operation_id: str) -> None:
                      _now_stamp(), operation_id),
                 )
                 if row["alternative_id"]:
-                    db.execute(
-                        "UPDATE alternatives SET status = 'failed' WHERE id = ?",
+                    has_revisions = db.execute(
+                        "SELECT 1 FROM revisions WHERE alternative_id = ? LIMIT 1",
                         (row["alternative_id"],),
+                    ).fetchone()
+                    db.execute(
+                        "UPDATE alternatives SET status = ? WHERE id = ?",
+                        ("ready" if has_revisions else "failed", row["alternative_id"]),
                     )
     finally:
         live.finish(operation_id)
@@ -668,48 +694,82 @@ async def _generate_suggestions(root: Path, config, revision: dict) -> list[dict
     if len(source) > MAX_SUGGEST_SOURCE:
         source = source[:80_000] + "\n<!-- middle of the source omitted -->\n" + source[-40_000:]
     checks = json_load(revision["checks_json"]) or {}
+    lineage = _revision_lineage(root, revision)
+    recent_edits = [
+        item["instruction"].strip()
+        for item in lineage
+        if item.get("instruction") and item["instruction"].strip()
+    ][-5:]
+    direction_summary = {
+        key: direction[key]
+        for key in ("title", "thesis", "axis", "signature", "techniques")
+        if direction.get(key)
+    }
+    visual_notes = {}
+    for vp in ("desktop", "narrow"):
+        vis = (checks.get(vp) or {}).get("visual") or {}
+        if vis:
+            visual_notes[vp] = {
+                "blank_canvases": vis.get("blank_canvases", 0),
+                "clipped_text_count": len(vis.get("clipped_text") or []),
+                "low_contrast_count": len(vis.get("low_contrast") or []),
+            }
     user_text = (
         "Project title: " + project["title"] + "\n"
         + "Brief: " + project["brief"] + "\n"
-        + "Chosen direction: " + str(direction.get("title", "")) + " - " + str(direction.get("thesis", "")) + "\n"
-        + "Instruction that produced this version: " + (revision["instruction"] or "(starting prototype)") + "\n"
+        + "Chosen direction: " + json.dumps(direction_summary, ensure_ascii=False) + "\n"
+        + "Edit history (oldest to newest): " + (json.dumps(recent_edits, ensure_ascii=False) if recent_edits else "(starting prototype)") + "\n"
         + "Requirement report: " + json.dumps(json_load(revision["requirements_json"]) or [], ensure_ascii=False) + "\n"
         + "Assumptions: " + json.dumps(json_load(revision["assumptions_json"]) or [], ensure_ascii=False) + "\n"
         + "Browser observations: "
-        + json.dumps({"status": checks.get("status"), "errors": (checks.get("errors") or [])[:5]}, ensure_ascii=False)
+        + json.dumps({"status": checks.get("status"), "errors": (checks.get("errors") or [])[:5], "visual": visual_notes}, ensure_ascii=False)
         + "\nCurrent source:\n" + source
     )
     prompt = (
         "You are the creative director for a browser prototype that was just built. Read the current "
-        "source and decide what the person would most enjoy doing next, like choosing a path in a "
-        "choose-your-own-adventure book. Write exactly three next steps. Return only one JSON object shaped as "
+        "source, the project's established visual world, and what the creator has already shaped, then propose "
+        "the three most compelling, tasteful next moves. Write exactly three next steps, one of each kind "
+        "(refine, expand, twist). Return only one JSON object shaped as "
         '{"suggestions":[{"kind":"refine","title":"...","change":"..."}]}. '
-        "Use one of each kind. refine: polish or fix something visible in this source. "
-        "expand: add a feature or content that builds on what already exists. "
-        "twist: a surprising creative leap that changes the experience and keeps the brief. "
-        "title is at most eight words. change is one to three sentences, specific to elements in the source, "
-        "that a developer can apply without asking questions. Do not ask for external resources or invented "
-        "media. Do not repeat the instruction that produced this version."
+        "refine: elevate visual craft, polish, legibility, or fix a flaw visible in the current piece. "
+        "expand: deepen the experience with a feature, state, or sensory detail native to this world. "
+        "twist: a bold, tasteful creative leap (a fresh perspective, material shift, or surprising interaction) "
+        "that still honors the brief and established soul of the project. "
+        "Write in crisp, human creative-direction language — describe what the viewer sees, feels, or interacts "
+        "with while naming visible parts or data-component names, NEVER raw JavaScript formulas, variable names, "
+        "or CSS code snippets. "
+        "title is at most 8 words (under 80 characters). change is 1 to 3 concise sentences (under 550 characters) "
+        "that a designer-developer can execute cleanly without asking questions. Do not ask for external resources "
+        "or invented media. Do not repeat earlier instructions."
     )
     response = await chat_completion(
         config,
         [{"role": "system", "content": prompt}, {"role": "user", "content": user_text}],
         max_tokens=min(config.code_max_tokens, 16000),
         json_schema=SUGGESTIONS_FORMAT,
+        on_delta=lambda _text, reasoning=False: None,
     )
     raw = response["content"]
     payload = next((item for item in _json_objects(raw) if isinstance(item.get("suggestions"), list)), None)
     if payload is None or len(payload["suggestions"]) != 3:
         raise ProviderError("The provider did not return exactly three suggestions.", raw)
     cleaned = []
+    seen_kinds: set[str] = set()
     for item in payload["suggestions"]:
         if not isinstance(item, dict) or item.get("kind") not in SUGGESTION_KINDS:
             raise ProviderError("A suggestion had an invalid kind.", raw)
         title, change = item.get("title"), item.get("change")
-        if (not isinstance(title, str) or not title.strip() or len(title) > 80
-                or not isinstance(change, str) or not change.strip() or len(change) > 600):
+        if (not isinstance(title, str) or not title.strip()
+                or not isinstance(change, str) or not change.strip()):
             raise ProviderError("A suggestion was incomplete or too long.", raw)
-        cleaned.append({"kind": item["kind"], "title": title.strip(), "change": change.strip()})
+        title_clean = " ".join(title.split())
+        change_clean = " ".join(change.split())
+        if len(title_clean) > 80 or len(change_clean) > 600:
+            raise ProviderError("A suggestion was incomplete or too long.", raw)
+        seen_kinds.add(item["kind"])
+        cleaned.append({"kind": item["kind"], "title": title_clean, "change": change_clean})
+    if len(seen_kinds) != 3:
+        raise ProviderError("Suggestions must include one refine, one expand, and one twist.", raw)
     return cleaned
 
 
@@ -768,7 +828,7 @@ def _after_publish(app: FastAPI, revision_id: str, *, copy_suggestions_from: str
 
 
 _HEX_COLOR = re.compile(r"#[0-9a-fA-F]{6}")
-_FONT_STACK = re.compile(r"[A-Za-z0-9 ,'\"-]+")
+_FONT_STACK = re.compile(r"[A-Za-z0-9 .,_'\"-]+")
 
 
 def _clean_palette(value) -> list[dict[str, str]] | None:
@@ -779,11 +839,11 @@ def _clean_palette(value) -> list[dict[str, str]] | None:
         if not isinstance(item, dict):
             return None
         name, hex_value = item.get("name"), item.get("hex")
-        if not isinstance(name, str) or not name.strip() or len(name) > 40:
+        if not isinstance(name, str) or not name.strip() or len(name.strip()) > 40:
             return None
-        if not isinstance(hex_value, str) or not _HEX_COLOR.fullmatch(hex_value):
+        if not isinstance(hex_value, str) or not _HEX_COLOR.fullmatch(hex_value.strip()):
             return None
-        colors.append({"name": name.strip(), "hex": hex_value.lower()})
+        colors.append({"name": name.strip(), "hex": hex_value.strip().lower()})
     return colors
 
 
@@ -793,7 +853,7 @@ def _clean_type(value) -> dict[str, str] | None:
     stacks = {}
     for key in ("display", "body"):
         stack = value.get(key)
-        if not isinstance(stack, str) or not stack.strip() or len(stack) > 120 or not _FONT_STACK.fullmatch(stack):
+        if not isinstance(stack, str) or not stack.strip() or len(stack.strip()) > 240 or not _FONT_STACK.fullmatch(stack.strip()):
             return None
         stacks[key] = stack.strip()
     return stacks
@@ -829,11 +889,12 @@ def _clean_direction(card, raw: str | None = None) -> dict:
     return cleaned
 
 
-def _recent_direction_looks(root: Path, project_id: str, limit: int = 15) -> str:
+def _recent_direction_looks(root: Path, project_id: str, limit: int = 8) -> str:
+    """High-level archetypes recently explored in other projects (omitting font stacks so desktop fonts aren't exhausted)."""
     with connect(root) as db:
         rows = db.execute(
             "SELECT result_json FROM operations WHERE kind='directions' AND status='succeeded' "
-            "AND project_id != ? ORDER BY created_at DESC LIMIT 8",
+            "AND project_id != ? ORDER BY created_at DESC LIMIT 6",
             (project_id,),
         ).fetchall()
     looks: list[str] = []
@@ -841,12 +902,36 @@ def _recent_direction_looks(root: Path, project_id: str, limit: int = 15) -> str
         for card in (json_load(row["result_json"]) or {}).get("directions", []):
             if not isinstance(card, dict) or not card.get("title"):
                 continue
-            names = "/".join(str(item.get("name", "")) for item in card.get("palette") or [] if isinstance(item, dict))
-            display = str((card.get("type") or {}).get("display", "")).split(",")[0].strip(" '\"")
-            looks.append(str(card["title"]) + (" (" + ", ".join(part for part in (names, display) if part) + ")" if names or display else ""))
+            axis = str(card.get("axis", "")).strip()[:80]
+            looks.append(str(card["title"]) + (f" ({axis})" if axis else ""))
             if len(looks) >= limit:
                 return "; ".join(looks)
     return "; ".join(looks)
+
+
+def _project_direction_history(root: Path, project_id: str, limit: int = 9) -> str:
+    """Prior directions already explored in THIS project so 'Try three more' discovers fresh ground."""
+    with connect(root) as db:
+        rows = db.execute(
+            "SELECT result_json FROM operations WHERE kind='directions' AND status='succeeded' "
+            "AND project_id = ? ORDER BY created_at DESC LIMIT 4",
+            (project_id,),
+        ).fetchall()
+    prior: list[str] = []
+    seen: set[str] = set()
+    for row in rows:
+        for card in (json_load(row["result_json"]) or {}).get("directions", []):
+            if not isinstance(card, dict) or not card.get("title"):
+                continue
+            title = str(card["title"]).strip()
+            if title.lower() in seen:
+                continue
+            seen.add(title.lower())
+            thesis = str(card.get("thesis", "")).strip()[:120]
+            prior.append(f"{title}: {thesis}" if thesis else title)
+            if len(prior) >= limit:
+                return "; ".join(prior)
+    return "; ".join(prior)
 
 
 async def _generate_directions(root: Path, config, request_data: dict, operation_id: str) -> tuple[dict, str]:
@@ -855,19 +940,28 @@ async def _generate_directions(root: Path, config, request_data: dict, operation
         raise RuntimeError("The saved project could not be found.")
     project = _with_reference_snapshot(project, request_data.get("_reference"))
     reference = _reference_data(root, project)
+    steer = (request_data.get("steer") or "").strip()
+    intent = project["reference_intent"]
 
     user_text = (
         "Project title: " + project["title"] + "\n"
         + "Brief: " + project["brief"] + "\n"
-        + "Reference intent: " + project["reference_intent"] + "\n"
-        + "Additional exploration: " + (request_data.get("steer") or "(none)") + "\n"
+        + "Reference intent: " + intent + "\n"
+        + ("Primary steering directive (all three directions must honor this while diverging within it): " + steer + "\n"
+           if steer else "Additional exploration: (none)\n")
         + "Uploaded asset manifest (metadata only): "
         + json.dumps(public_assets(request_data.get("_assets") or []), ensure_ascii=False)
         + "\n"
     )
     if reference and config.vision_supported:
+        intent_note = (
+            "Reconstruct intent: faithfully preserve the attached reference's subject, identity, and visual character "
+            "across all three directions; diverge on rendering craft, materiality, lighting, staging, and interaction."
+            if intent == "reconstruct"
+            else "Inspire intent: use the attached reference as visual energy, mood, or form evidence and reinterpret it freely across three distinct worlds."
+        )
         user_content = [
-            {"type": "text", "text": user_text + "Use the attached reference as requested."},
+            {"type": "text", "text": user_text + intent_note},
             {
                 "type": "image_url",
                 "image_url": {
@@ -881,35 +975,49 @@ async def _generate_directions(root: Path, config, request_data: dict, operation
             user_text += "A reference image exists, but vision is disabled for this model configuration."
         user_content = user_text
     recent_looks = _recent_direction_looks(root, project["id"])
+    prior_same = _project_direction_history(root, project["id"])
     prompt = (
         "You are the creative director for exactly one project. Treat this brief as one of one: nothing you "
-        "made for other projects applies here, and there is no house style.\n"
-        "Before you write anything, reason it through. What world is this from? Who is it for, and what do "
-        "they already find beautiful? What are the genre's conventions, its canon, its materials, its "
-        "vocabulary, its best existing work, and the cliches to escape? What would make an expert in this "
-        "niche stop and stare?\n"
+        "made for other projects applies here, and you have no fixed house style.\n"
+        "Before you write anything, reason deeply and adaptively about this specific situation. What world is "
+        "this from? Who is it for, and what do they genuinely find extraordinary? What are the genre's craft "
+        "traditions, materials, spatial logic, rhythm, and vocabulary — and what cliches would make it look "
+        "generic? Meet the user where they are: if the user already expressed a clear visual sensibility or "
+        "constraint, honor it wholeheartedly; if the brief is wide open, explore the full creative potential "
+        "freshly without forcing any preset aesthetic.\n"
         "Then create exactly three materially different directions for a browser experience. Make them "
-        "differ on real axes, such as what the page is (its structure), art direction, interaction model, "
-        "narrative, and rendering technique, not just color. Aim for an exceptional result that can still be "
-        "built well in one standalone HTML file with inline CSS and JavaScript and no network. These tools "
-        "are available, to use only when the brief earns them and never as defaults: Three.js WebGL with "
-        "custom shaders and post-processing, Canvas 2D generative drawing, SVG filters and morphing, CSS 3D "
-        "transforms, scroll-driven and pointer-driven motion, physics, and the Web Audio API. "
-        "Give each direction one named signature move, plus the 2 to 5 techniques it relies on. Each "
-        "direction decides how much motion its subject calls for, including none.\n"
-        "Treat a reference as visual evidence only; do not claim it specifies behavior. Keep the stated intent.\n"
-        "Palette: 4 to 6 colors as #rrggbb, ordered background, surface, text, then accents. Name each color "
-        "after something in this project's own world, never with generic role words. Type: a display and a "
-        "body font stack built from families installed on common desktop systems, each ending with a generic "
-        "family, chosen for this niche. The preview blocks web fonts. Vary the type across the three directions.\n"
-        "Avoid falling back to a default look such as a terminal or phosphor screen, a cockpit HUD, or "
-        "paper-and-ink editorial, unless this brief truly calls for it.\n"
+        "differ on real structural and experiential axes — such as information architecture, art direction, "
+        "interaction model, narrative framing, or rendering craft — never merely cosmetic color swaps. "
+        "When the reference intent is 'reconstruct', keep the reference's subject and identity faithful while "
+        "diverging on rendering technique, materiality, lighting, staging, and interaction. "
+        "Aim for an extraordinary result that can still be built reliably in one standalone HTML file with "
+        "inline CSS and JavaScript and no network. The full range of standalone browser craft is available, "
+        "chosen strictly by what the brief earns and never as defaults: expressive typographic systems, CSS "
+        "Grid and editorial layout architecture, procedural SVG illustration and filters, tactile state-driven "
+        "interfaces, calm stillness, Canvas 2D generative drawing, CSS 3D transforms, core Three.js WebGL with "
+        "custom shaders and render-target passes (no external addons), physics, scroll- or pointer-responsive "
+        "motion, and Web Audio synthesis. "
+        "Give each direction one defining creative move (signature) and the 2 to 5 concrete craft techniques "
+        "it relies on. Each direction decides how much motion its subject calls for, including none.\n"
+        "Treat a visual reference as visual evidence only; do not claim it dictates hidden behavior.\n"
+        "Palette: 4 to 6 colors as #rrggbb ordered purposefully for this direction (typically ground, surface, "
+        "primary ink/foreground, and key accents or signals). Name each color after something inside this "
+        "project's own world, never with generic role words. Type: a display and a body font stack built from "
+        "families installed on common desktop systems, each ending with a generic family, chosen authentically "
+        "for this genre. The preview blocks web fonts. Vary the typography across the three directions.\n"
+        "Derive every aesthetic, structural, chromatic, and tonal decision freshly from this brief's own world "
+        "— never fall back to stock templates or unrelated category defaults.\n"
         + (
-            "These looks were used recently in other projects. Do not repeat them unless this brief demands it: "
-            + recent_looks + ".\n"
+            "Earlier directions already explored for THIS project (propose genuinely unexplored angles unless the "
+            "user steered toward evolving one): " + prior_same + ".\n"
+            if prior_same else ""
+        )
+        + (
+            "Recent directions in other unrelated projects (do not recycle these idioms unless this brief "
+            "independently calls for them): " + recent_looks + ".\n"
             if recent_looks else ""
         )
-        + "For every behavior assumption, say that it is inferred and editable. If none applies, say so.\n"
+        + "For every behavior assumption, note briefly that it is inferred and editable. If none applies, say so.\n"
         "Return only one JSON object with a directions array of three objects. Each has the keys id (short "
         "kebab-case), title, thesis, axis, benefit, tradeoff, behavior_assumption, signature, techniques "
         "(array of short strings), palette (array of objects with name and hex), and type (object with "
@@ -987,10 +1095,10 @@ async def _generate_skill(root: Path, config, operation_id: str, request_data: d
         "Project title: " + project["title"] + "\n"
         + "Brief: " + project["brief"] + "\n"
         + "Chosen direction: " + json.dumps(
-            {key: direction[key] for key in ("title", "thesis", "axis", "palette", "type") if key in direction},
+            {key: direction[key] for key in ("title", "thesis", "axis", "signature", "techniques", "palette", "type") if key in direction},
             ensure_ascii=False,
         ) + "\n"
-        + "Instructions in order (the first built the page, each later one corrected the previous version): "
+        + "Instructions in order (the first built the page; each later one refined, expanded, or corrected it): "
         + json.dumps(instructions, ensure_ascii=False) + "\n"
         + "Requirement report: " + json.dumps(json_load(revision["requirements_json"]) or [], ensure_ascii=False) + "\n"
         + "Assumptions: " + json.dumps(json_load(revision["assumptions_json"]) or [], ensure_ascii=False) + "\n"
@@ -1000,16 +1108,18 @@ async def _generate_skill(root: Path, config, operation_id: str, request_data: d
     )
     prompt = (
         "You distill a successful creative session into a reusable skill. The skill teaches another agent "
-        "to make NEW pieces in the same style for ANY subject. Capture the subject-specific content "
-        "(subject, data, copy, imagery) as variables. Capture the style, structure and technique as steps and "
-        "decisions. Each later user instruction is a correction of what went wrong, so turn it into a step, "
-        "a decision or a don't. The reader is a weaker model that follows text literally. Write steps in order, "
-        "concrete, and say what the reader should see after each one. The output of the skill is one standalone "
-        "HTML file with inline CSS and JS. It uses no network and no external fonts, only system font stacks. "
-        "Three.js may be used only if the environment supplies it. NEVER include the finished page or large "
-        "parts of it. Snippets have at most 40 lines and only cover parts the reader cannot get right otherwise. "
-        "Use kebab-case for the name. The description says what the skill makes and when to use it. "
-        "Return only one JSON object shaped as "
+        "to craft NEW pieces with the same aesthetic sensibility, structural rigor, and technical craft for "
+        "ANY subject — never a literal copy of this project's subject matter. Separate subject-specific "
+        "content (topic, data, copy, imagery) cleanly into variables. Distill the transferable visual logic, "
+        "proportions, craft judgment, and technical architecture into clear steps, decisions, and guardrails. "
+        "Interpret later user instructions accurately as refinements, expansions, or corrections, and encode the "
+        "resulting craft wisdom. Write steps in order, concrete and verifiable, saying what the builder should "
+        "see after each one. The output of the skill is one standalone HTML file with inline CSS and JS, "
+        "using no network and system font stacks. Three.js may be used only if the environment supplies it. "
+        "NEVER copy the finished page or large chunks of it. Snippets have at most 40 lines and only cover "
+        "reusable technical mechanisms (such as a shader, lighting rig, or layout pattern) that are hard to "
+        "recreate from prose alone. Use kebab-case for the name. The description says what the skill makes "
+        "and when to use it. Return only one JSON object shaped as "
         '{"name":"...","description":"...","goal":"...","variables":[{"name":"...","meaning":"...","example":"..."}],'
         '"done_means":["..."],"steps":[{"do":"...","expect":"...","if_not":"..."}],'
         '"decisions":[{"choice":"...","reason":"..."}],"donts":[{"avoid":"...","because":"..."}],'
@@ -1143,26 +1253,41 @@ def _style_guidance(direction: dict) -> str:
 
 
 CRAFT_STANDARD = (
-    "Taste standard for this first build. Notice, then decide.\n"
-    "First decide in one sentence what the page does for the visitor. Pick devices after that. One "
-    "signature move carries the identity. More of the same device is not a second move, and two strong "
-    "moves fight. Decide the amount of motion from the subject and the brief. It can be none. A page "
-    "with one motion peak reads stronger than three. Motion the brief or the user asks for gets full care.\n"
-    "One dominant element per view. Hierarchy must survive a squint. Use at most two type families, real "
-    "scale contrast, a measure of 45 to 75 characters, and text-wrap: balance on headings. Justify the "
-    "type from the subject. Take color from the subject's world, with one accent that has one job. Avoid "
-    "pure black text on pure white, and avoid the default palette for the category unless the brief asks "
-    "for it. Leave more space above a heading than below it. Group by proximity before adding borders or cards.\n"
-    "Notice and avoid generic tells unless the brief earns them: identical icon cards, three equal "
-    "columns, nested cards, an eyebrow label above every heading, gradient text, glass as decoration, "
-    "fake dashboards, invented statistics. Swap test: if another project's name could replace this one "
-    "and nothing breaks, the page is generic. Make it specific. Write real, specific copy with no "
-    "invented numbers and no hype words such as revolutionize, supercharge, seamless, cutting-edge, "
-    "unlock, empower, leverage, streamline, robust, elevate, journey, delve or world-class.\n"
-    "Finish: give every interactive element distinct hover, focus-visible, active and disabled states. "
-    "Keep changing numbers in tabular numerals. Pause every loop while it is off-screen or the tab is "
-    "hidden. Cap canvas devicePixelRatio at 2. Under prefers-reduced-motion, show a finished state with "
-    "fewer and gentler movements, keeping the meaning.\n"
+    "Taste standard for this first build. Reason holistically from the subject, never from a preset.\n"
+    "First decide in one sentence what this experience does for the person using it and what makes it "
+    "unmistakably belong to its own world. Let the genre and brief govern everything: a hushed editorial essay, "
+    "an exhilarating arcade game, a tactile 3D physical specimen, a dense interactive instrument, and a bold "
+    "expressive poster each have completely different visual grammar, density, color breadth, and rhythm.\n"
+    "Establish clear, intentional hierarchy that survives a squint — whether built around one dominant focal "
+    "stage, a framed physical artifact, or a balanced playfield and HUD. Commit to one cohesive defining move "
+    "rather than piling on competing gimmicks. Decide the amount of motion purely from the subject and brief, "
+    "including none; when motion or interaction is central, give it responsive, physical care.\n"
+    "Typography: choose scale contrast, measure, weight, and spacing that feel native to this world (for "
+    "editorial prose, comfortable reading measure and balanced headings; for tools, games, or posters, "
+    "genre-authentic legibility and presence). Color: derive every tone and contrast decision from the "
+    "subject's world — whether stark monochrome, disciplined single-accent, or a rich multi-signal palette "
+    "where every hue has clear meaning. Avoid generic template filler unless the brief earns it: no cookie-"
+    "cutter icon grids, no invented statistics, no decorative chrome without purpose, and no hype buzzwords "
+    "(revolutionize, supercharge, seamless, cutting-edge, unlock, empower, leverage, streamline, robust, "
+    "elevate, delve, world-class). Swap test: if another project's name could replace this one and nothing "
+    "breaks, sharpen the specificity until it could only belong here.\n"
+    "Finish and reliability: ensure the whole primary artifact fits cleanly inside both desktop (1280×800) "
+    "and mobile (390×844) viewports without clipping or horizontal overflow. Give every interactive element "
+    "clear hover, focus-visible, active, and disabled states. Keep changing numbers in tabular numerals. "
+    "Read :root CSS custom properties into Canvas/WebGL colors where practical so color tuning flows through. "
+    "Always draw a complete, legible initial frame immediately on load before pausing off-screen or hidden-tab "
+    "animation loops. Cap canvas devicePixelRatio at 2. Under prefers-reduced-motion, present a finished state "
+    "with gentler or static transitions that keep the full meaning.\n"
+)
+
+REFINE_CRAFT_STANDARD = (
+    "Holistic craft standard for this edit: honor the project's established visual world, color palette "
+    "(including any user color edits already in the source), and working interactions unless the instruction "
+    "explicitly asks to pivot. Match the user's exact scope and ambition with full visual and interactive "
+    "finish. When fixing broken framing, clipping, contrast, or layout issues — or executing an explicit "
+    "redesign — refactor root layout and structure cleanly rather than applying timid surface patches. Keep "
+    "copy specific and authentic with no invented numbers or hype filler, and verify clean framing on both "
+    "desktop and narrow viewports.\n"
 )
 
 
@@ -1176,51 +1301,57 @@ async def _generate_artifact(
     mode: str,
     targets: list[dict[str, str]] | None = None,
     parent_html: str | None = None,
-    assets: list[dict[str, Any]] | None = None,
+    prior_instructions: list[str] | None = None,
     view_images: list[dict] | None = None,
     view_error: str | None = None,
+    assets: list[dict[str, Any]] | None = None,
     operation_id: str,
 ) -> tuple[dict[str, Any], str]:
     assets = assets or []
     allowed_asset_ids = {item["id"] for item in assets}
     reference = _reference_data(root, project)
+    lineage_instructions = [*(prior_instructions or []), instruction]
     requested_3d, requested_video = _feature_requests(
         "\n".join((project["brief"], direction.get("title", ""), direction.get("thesis", ""))),
         instruction,
+        history=lineage_instructions,
     )
     intent = project["reference_intent"]
     preamble = (
         "You are implementing a browser prototype, not writing a plan. Build one polished, responsive, "
         "accessible, standalone HTML document. Inline CSS and JavaScript. Preserve existing working "
-        "behavior and all unrelated visual/code decisions during refinement. Address every explicit "
-        "user requirement; do not silently drop a requirement. Use fixture content. Make declared "
-        "interactions work with keyboard input and respect reduced motion. Resize canvases with the "
-        "viewport. Use no network requests, external resources, package imports, forms, inline event "
-        "attributes, external links, or programmatic navigation. Use addEventListener and same-document "
-        "fragment links. Put a short descriptive data-component attribute on every meaningful part of "
-        "the page (header, each card or panel, controls, key text) and keep those names stable when "
-        "refining, so the user can point at parts. Refer to uploaded media only by the provided asset "
-        "IDs: use `studio-asset:<id>` "
-        "in HTML/CSS URLs or `STUDIO_ASSETS[\"<id>\"]` in JavaScript. Do not invent media URLs or "
-        "inline asset bytes. The global STUDIO_ASSETS dictionary is supplied at runtime/export. "
+        "behavior and unrelated visual/code decisions during refinement, while refactoring cleanly whenever "
+        "needed to fulfill the instruction or fix broken layout. Address every explicit user requirement; do "
+        "not silently drop a requirement. Populate with authentic, domain-specific local content (no network "
+        "fetches). Make declared interactions work with keyboard input and respect reduced motion. Resize "
+        "canvases cleanly with the viewport. Use no network requests, external resources, package imports, "
+        "<form> elements, Web Workers, inline event attributes, external links, target attributes, or "
+        "programmatic navigation. Use addEventListener and same-document fragment links. Put a short "
+        "descriptive data-component attribute on every meaningful part of the page (header, each card or "
+        "panel, controls, key text) and keep those names stable when refining, so the user can point at parts. "
+        "Refer to uploaded media only by the provided asset IDs: use `studio-asset:<id>` in HTML/CSS URLs or "
+        "`STUDIO_ASSETS[\"<id>\"]` in JavaScript. Do not invent media URLs or inline asset bytes. The global "
+        "STUDIO_ASSETS dictionary is supplied at runtime/export. "
         "If the request calls for 3D, three-dimensional, three D, or WebGL, implement a real Three.js "
-        "WebGLRenderer scene; CSS perspective/depth alone does not satisfy it. Do not import THREE or "
-        "use a CDN: window.THREE and THREE.GLTFLoader are supplied. If a GLB is supplied, load it via "
-        "THREE.GLTFLoader using its STUDIO_ASSETS data URL. If the request calls for video or "
-        "background video, use a provided MP4/WebM asset in a real <video> element with controls or "
-        "muted playback. With no compatible uploaded video, show an honest static fallback and report "
-        "needs_asset; never simulate video with CSS and claim it plays. Include a report of each user "
-        "requirement with status implemented, needs_asset, or unsupported, and concise assumptions. "
-        "The report describes your implementation intent, not verified runtime behavior. Return only "
-        "one strict JSON object with `html` (the full document), `requirements` (array of objects with "
-        "request/status/detail), and `assumptions` (array of strings). Do not use Markdown fences."
+        "WebGLRenderer scene; CSS perspective/depth alone does not satisfy it. Do not import THREE or use a "
+        "CDN: ONLY core window.THREE and THREE.GLTFLoader are supplied (examples/jsm addons such as "
+        "OrbitControls, EffectComposer, UnrealBloomPass, or RoomEnvironment are NOT bundled — implement "
+        "pointer orbit math and any WebGLRenderTarget shader passes directly). If a GLB is supplied, load it "
+        "via THREE.GLTFLoader using its STUDIO_ASSETS data URL. If the request calls for real video playback "
+        "or background video, use a provided MP4/WebM asset in a real <video> element with controls or muted "
+        "playback. With no compatible uploaded video, show an honest static fallback and report needs_asset; "
+        "never simulate video with CSS and claim it plays. Include a report of each user requirement with "
+        "status implemented, needs_asset, or unsupported, and concise assumptions. The report describes your "
+        "implementation intent, not verified runtime behavior. Return only one strict JSON object with `html` "
+        "(the full document), `requirements` (array of objects with request/status/detail), and `assumptions` "
+        "(array of strings). Do not use Markdown fences."
     )
     request_text = (
         "Project: " + project["title"] + "\n"
         + "Brief: " + project["brief"] + "\n"
         + "Reference intent: " + intent + "\n"
         + "Selected direction: " + json.dumps(direction, ensure_ascii=False) + "\n"
-        + (_style_guidance(direction) + CRAFT_STANDARD if mode == "prototype" else "")
+        + (_style_guidance(direction) + CRAFT_STANDARD if mode == "prototype" else REFINE_CRAFT_STANDARD)
         + "Uploaded asset manifest (metadata only; binary content is not sent): "
         + json.dumps(public_assets(assets), ensure_ascii=False) + "\n"
     )
@@ -1237,12 +1368,15 @@ async def _generate_artifact(
     elif mode == "prototype":
         request_text += "Additional user direction: (none)\n"
     if mode == "refine":
+        if prior_instructions:
+            request_text += (
+                "Earlier user edits on this lineage (oldest first; preserve these choices unless superseded "
+                "by the new instruction): " + json.dumps(prior_instructions[-8:], ensure_ascii=False) + "\n"
+            )
         request_text += (
-            "Refine the existing source. Preserve everything not affected by the instruction and keep "
-            "the selected direction recognizable. Follow the user's instruction exactly in scope. When it asks "
-            "for motion or a look, give it full craft. When a change is weak, prefer cutting or enlarging the "
-            "dominant element over adding more. Write any new text as real, specific copy with no invented "
-            "numbers and no hype words.\nInstruction: " + instruction + "\n"
+            "Refine the existing source. Where the existing source (including any manual color edits) diverges "
+            "from the original direction defaults, treat the existing source and newer user instructions as "
+            "authoritative.\nInstruction: " + instruction + "\n"
         )
         if targets:
             request_text += (
@@ -1350,12 +1484,17 @@ async def _generate_artifact(
             "Evidence:\n- " + "\n- ".join(evidence[:12])
             + "\n\nCurrent response/source to repair:\n" + repair_context
         )
-        repair_messages = list(messages)
-        repair_messages[0] = {
-            "role": "system",
-            "content": preamble + " Apply one evidence-led repair and preserve unrelated behavior.",
-        }
-        repair_messages.append({"role": "user", "content": repair_prompt})
+        # Avoid resending parent_html alongside broken source (saves up to 350 KB of duplicate context)
+        repair_base_user = request_text if mode == "refine" else messages[1]["content"]
+        repair_messages = [
+            {
+                "role": "system",
+                "content": preamble + " Apply one evidence-led repair and preserve unrelated behavior.",
+            },
+            {"role": "user", "content": repair_base_user},
+            {"role": "assistant", "content": "I produced an initial prototype that needs evidence-led repair."},
+            {"role": "user", "content": repair_prompt},
+        ]
         live.start(operation_id, "repairing", config.code_max_tokens)
         response = await chat_completion(
             config, repair_messages, max_tokens=config.code_max_tokens, json_schema=ARTIFACT_FORMAT,
@@ -1429,10 +1568,50 @@ def _json_objects(content: str):
             yield payload
 
 
+def _extract_json_html_field(content: str) -> str | None:
+    """Decode the JSON-escaped `html` string even if another part of the JSON object is malformed."""
+    match = re.search(r'"html"\s*:\s*"', content)
+    if not match:
+        return None
+    out: list[str] = []
+    idx = match.end()
+    length = len(content)
+    escapes = {'"': '"', "\\": "\\", "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
+    while idx < length:
+        ch = content[idx]
+        if ch == '"':
+            decoded = "".join(out)
+            if re.search(r"(?is)<!doctype\s+html\b.*</html\s*>", decoded):
+                return decoded
+            return None
+        if ch == "\\" and idx + 1 < length:
+            nxt = content[idx + 1]
+            if nxt in escapes:
+                out.append(escapes[nxt])
+                idx += 2
+                continue
+            if nxt == "u" and idx + 6 <= length:
+                try:
+                    out.append(chr(int(content[idx + 2 : idx + 6], 16)))
+                    idx += 6
+                    continue
+                except ValueError:
+                    pass
+            out.append(nxt)
+            idx += 2
+            continue
+        out.append(ch)
+        idx += 1
+    return None
+
+
 def _load_report_payload(content: str) -> dict[str, Any] | None:
     for payload in _json_objects(content):
         if isinstance(payload.get("html"), str):
             return payload
+    decoded_html = _extract_json_html_field(content)
+    if decoded_html:
+        return {"html": decoded_html}
     document = re.search(r"(?is)<!doctype\s+html\b.*</html\s*>", content.strip())
     return {"html": document.group(0)} if document else None
 
@@ -1482,23 +1661,50 @@ def _parse_artifact_report(content: str) -> dict[str, Any]:
     }
 
 
-def _feature_requests(text: str, latest_instruction: str = "") -> tuple[bool, bool]:
+def _feature_requests(
+    text: str, latest_instruction: str = "", history: list[str] | None = None
+) -> tuple[bool, bool]:
     cue_3d = r"\b(?:3d|three[- ]dimensional|three d|webgl)\b"
-    cue_video = r"\b(?:background[- ]?video|video(?:\s+background|\s+backdrop)?)\b"
-    negative = r"\b(?:no|without|avoid|remove|drop|skip|omit|disable|replace|instead of|rather than|do not|don't)\b"
+    cue_3d_neg = (
+        r"\b(?:no|without|avoid|remove|drop|skip|omit|disable|zero|replace|instead of|rather than|do not|don't)\b"
+        r".{0,40}(?:3d|three[- ]dimensional|three d|webgl)\b"
+        r"|\b(?:3d|three[- ]dimensional|three d|webgl)\b.{0,30}(?:instead|rather than)"
+        r"|\b(?:css\s+3d|pure\s+dom|2d\s+only|canvas\s+2d\s+only)\b"
+    )
+    cue_video = r"\b(?:background[- ]?video|stock[- ]?video|looping[- ]?video|hero[- ]?video|video)\b"
+    cue_video_false = r"\b(?:video\s+(?:game|games|gaming|call|calls|chat|conference|editor|editing|card)|music\s+video)\b"
+    negative = r"\b(?:no|without|avoid|remove|drop|skip|omit|disable|zero|replace|instead of|rather than|do not|don't)\b"
 
-    def requested(pattern: str) -> bool:
-        baseline = bool(re.search("(?i)" + pattern, text))
-        if not latest_instruction.strip():
-            return baseline
-        escaped_negative = r"(?i)(?:" + negative + r").{0,60}" + pattern + r"|" + pattern + r".{0,40}(?:instead|rather than)"
-        if re.search(escaped_negative, latest_instruction):
+    def evaluate_3d(chunk: str) -> bool | None:
+        if not chunk.strip():
+            return None
+        if re.search("(?i)" + cue_3d_neg, chunk):
             return False
-        if re.search("(?i)" + pattern, latest_instruction):
+        if re.search("(?i)" + cue_3d, chunk):
             return True
-        return baseline
+        return None
 
-    return requested(cue_3d), requested(cue_video)
+    def evaluate_video(chunk: str) -> bool | None:
+        if not chunk.strip():
+            return None
+        cleaned = re.sub("(?i)" + cue_video_false, " ", chunk)
+        escaped_neg = r"(?i)(?:" + negative + r").{0,50}(?:" + cue_video + r"|\bvideo\b)|\bvideo\b.{0,30}(?:instead|rather than)"
+        if re.search(escaped_neg, cleaned):
+            return False
+        if re.search("(?i)" + cue_video, cleaned):
+            return True
+        return None
+
+    def resolve(evaluator) -> bool:
+        state = bool(evaluator(text))
+        steps = history if history is not None else ([latest_instruction] if latest_instruction.strip() else [])
+        for step in steps:
+            verdict = evaluator(step)
+            if verdict is not None:
+                state = verdict
+        return state
+
+    return resolve(evaluate_3d), resolve(evaluate_video)
 
 
 def _video_assets(assets: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -2766,8 +2972,11 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
             if not revision:
                 raise HTTPException(404, "That version was not found.")
             direction = json_load(_alternative_direction(root, revision["alternative_id"])) or {}
+            project = _get_project(root, revision["project_id"]) or {}
             instructions = [item["instruction"] for item in _revision_lineage(root, revision)]
-            context = enhance_tools.grounding(direction, revision["source_html"], instructions)
+            context = enhance_tools.grounding(
+                direction, revision["source_html"], instructions, brief=str(project.get("brief", ""))
+            )
         messages = enhance_tools.build_messages(body.mode, body.level, text, context)
         return StreamingResponse(
             enhance_tools.stream(config, messages),

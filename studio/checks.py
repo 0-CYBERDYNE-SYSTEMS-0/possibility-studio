@@ -10,7 +10,11 @@ from typing import Any
 
 BLANK_SHARE = 0.02
 PIXEL_DELTA = 24
-FALLBACK_PATTERN = r"(could not start|failed to load|not supported|unavailable|fallback|flat preview|something went wrong|error loading)"
+FALLBACK_PATTERN = (
+    r"(could not start|failed to load|flat preview|something went wrong|error loading|"
+    r"(?:webgl|3d|three\.?js|canvas|video|audio|browser|device|gpu|hardware)[^.!\n]{0,40}"
+    r"(?:not supported|unavailable|fallback))"
+)
 
 
 async def browser_check(source: str) -> dict[str, Any]:
@@ -81,7 +85,8 @@ async def _check_in_chromium(async_playwright, source: str, errors: list[str]) -
                     )
                 except Exception:
                     pass
-                await page.wait_for_timeout(250)
+                has_canvas = await page.evaluate("() => document.querySelectorAll('canvas').length > 0")
+                await page.wait_for_timeout(700 if has_canvas else 250)
                 observations[name] = await page.evaluate(
                     """() => {
                       const root = document.documentElement;
@@ -89,10 +94,13 @@ async def _check_in_chromium(async_playwright, source: str, errors: list[str]) -
                       const videos = [...document.querySelectorAll('video')];
                       const overflowCulprits = (() => {
                         const viewport = root.clientWidth;
+                        const rootClipsX = ['auto', 'scroll', 'hidden', 'clip'].includes(getComputedStyle(root).overflowX)
+                          || ['auto', 'scroll', 'hidden', 'clip'].includes(getComputedStyle(body).overflowX);
                         const candidates = [...body.querySelectorAll('*')].flatMap(element => {
                           const rect = element.getBoundingClientRect();
                           if (!rect.width || !rect.height) return [];
-                          for (let ancestor = element.parentElement; ancestor && ancestor !== body.parentElement; ancestor = ancestor.parentElement) {
+                          if (rootClipsX) return [];
+                          for (let ancestor = element.parentElement; ancestor; ancestor = ancestor.parentElement) {
                             if (['auto', 'scroll', 'hidden', 'clip'].includes(getComputedStyle(ancestor).overflowX)) return [];
                           }
                           const style = getComputedStyle(element);
@@ -162,7 +170,17 @@ VISUAL_JS = """(fallbackPattern) => {
     const parts = match[1].split(/[ ,\\/]+/).filter(Boolean).map(Number);
     return [parts[0], parts[1], parts[2], parts.length > 3 ? parts[3] : 1];
   };
-  const canvases = [...document.querySelectorAll('canvas')].map((element, index) => ({element, index})).filter(item => visible(item.element)).slice(0, 4).map(item => ({index: item.index, width: Math.round(item.element.getBoundingClientRect().width), height: Math.round(item.element.getBoundingClientRect().height)}));
+  const canvases = [...document.querySelectorAll('canvas')]
+    .map((element, index) => ({element, index}))
+    .filter(item => {
+      if (!visible(item.element)) return false;
+      const st = getComputedStyle(item.element);
+      // Skip decorative subtle grain/texture overlays (aria-hidden + pointer-events: none + low opacity)
+      if (item.element.getAttribute('aria-hidden') === 'true' && st.pointerEvents === 'none' && Number(st.opacity) < 0.35) return false;
+      return true;
+    })
+    .slice(0, 4)
+    .map(item => ({index: item.index, width: Math.round(item.element.getBoundingClientRect().width), height: Math.round(item.element.getBoundingClientRect().height)}));
   const fallback = new RegExp(fallbackPattern, 'i');
   const fallbackText = [];
   const clipped = [];
@@ -178,16 +196,31 @@ VISUAL_JS = """(fallbackPattern) => {
       clipped.push({selector: selectorOf(element).slice(0, 140), text: text.slice(0, 80)});
     }
     if (contrast.length < 300 && parseFloat(style.fontSize) >= 10) {
-      let background = null;
+      const layers = [];
       let skip = false;
       for (let node = element; node; node = node.parentElement) {
         const nodeStyle = getComputedStyle(node);
         if (nodeStyle.backgroundImage !== 'none') { skip = true; break; }
         const color = parse(nodeStyle.backgroundColor);
-        if (color && color[3] > 0) { background = color; break; }
+        if (color && color[3] > 0) {
+          layers.push(color);
+          if (color[3] >= 0.999) break;
+        }
+      }
+      // Composite semi-transparent backgrounds from bottom (white canvas or deepest opaque layer) up
+      let background = [255, 255, 255, 1];
+      for (let i = layers.length - 1; i >= 0; i--) {
+        const layer = layers[i];
+        const a = layer[3];
+        background = [
+          layer[0] * a + background[0] * (1 - a),
+          layer[1] * a + background[1] * (1 - a),
+          layer[2] * a + background[2] * (1 - a),
+          1,
+        ];
       }
       const foreground = parse(style.color);
-      if (!skip && foreground) contrast.push({selector: selectorOf(element).slice(0, 140), text: text.slice(0, 80), foreground, background: background || [255, 255, 255, 1]});
+      if (!skip && foreground) contrast.push({selector: selectorOf(element).slice(0, 140), text: text.slice(0, 80), foreground, background});
     }
   }
   return {canvases, fallbackText, clipped, contrast};
@@ -425,18 +458,24 @@ async def _shoot(async_playwright, source: str) -> bytes:
                 pass
 
 
-async def capture_views(source: str, targets: list[dict]) -> tuple[list[dict], str | None]:
+async def capture_views(
+    source: str, targets: list[dict], *, include_narrow: bool = False
+) -> tuple[list[dict], str | None]:
     try:
         from playwright.async_api import async_playwright
     except ImportError:
         return [], "Playwright is not installed."
     try:
-        return await asyncio.wait_for(_capture(async_playwright, source, targets), timeout=30), None
+        return await asyncio.wait_for(
+            _capture(async_playwright, source, targets, include_narrow=include_narrow), timeout=35
+        ), None
     except Exception as exc:
         return [], "Screenshot unavailable: " + str(exc)[:250]
 
 
-async def _capture(async_playwright, source: str, targets: list[dict]) -> list[dict]:
+async def _capture(
+    async_playwright, source: str, targets: list[dict], *, include_narrow: bool = False
+) -> list[dict]:
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch(headless=True)
         try:
@@ -478,6 +517,17 @@ async def _capture(async_playwright, source: str, targets: list[dict]) -> list[d
                     "media_type": "image/jpeg",
                     "bytes": data,
                 })
+            if include_narrow and len(views) < 4:
+                narrow_page = await context.new_page()
+                await narrow_page.set_viewport_size({"width": 390, "height": 844})
+                await narrow_page.set_content(source, wait_until="load", timeout=8000)
+                await narrow_page.wait_for_timeout(900)
+                views.append({
+                    "label": "Current version at 390x844 (narrow/mobile)",
+                    "media_type": "image/jpeg",
+                    "bytes": await narrow_page.screenshot(type="jpeg", quality=72),
+                })
+                await narrow_page.close()
             return views
         finally:
             try:

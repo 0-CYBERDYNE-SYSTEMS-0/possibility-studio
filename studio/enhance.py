@@ -7,6 +7,7 @@ import time
 from typing import AsyncIterator
 
 from .provider import ProviderError, chat_completion
+from .theme import parse_theme
 
 MAX_TOKENS = 16000
 THINKING_INTERVAL = 0.4
@@ -18,26 +19,50 @@ WORD_LIMITS = {
     "edit": {"subtle": 120, "bold": 150, "extreme": 250},
 }
 
-BRIEF_SECTIONS = (
-    "Intent (one line). "
-    "Point of view (the single idea the design commits to). "
-    "Composition and hierarchy. "
-    "Typography (system stacks, scale contrast, weight, tracking, one moment of typographic drama). "
-    "Color (a restrained palette with roles and one accent rule). "
-    "Material, texture and light. "
-    "Motion and interaction (what moves, easing and duration, what answers the pointer; honor reduced motion). "
-    "Craft details (3 to 6 concrete details that signal care). "
-    "Avoid (patterns that make work look templated or machine-made: default purple-blue gradients, glass cards "
-    "everywhere, emoji as icons, three equal feature cards, everything centered, generic hero plus button, "
-    "heavy drop shadows on everything, filler copy)."
+BRIEF_GUIDANCE = (
+    "Sharpen what makes this project singular: its core intent, its audience and world, the feeling or "
+    "atmosphere it should evoke, what matters most in composition, interaction, motion, and finish, and the "
+    "experiential stakes that separate extraordinary work in this specific genre from generic templates. "
+    "Leave visual territory genuinely open so three materially different creative directions can emerge — "
+    "do not lock in hex codes, rigid layout grids, or one predetermined style unless the user explicitly "
+    "asked for them. Match the medium: a game, a 3D physical object, an interactive instrument, a playful "
+    "micro-app, and a quiet editorial page each have completely different measures of taste and restraint."
 )
 
-LEVELS = {
-    "subtle": "Level subtle: tighten the wording and add 3 to 5 precise taste cues. At most {limit} words.",
-    "bold": "Level bold: use the full structure. At most {limit} words.",
+BRIEF_LEVELS = {
+    "subtle": (
+        "Level subtle: tighten the wording and weave in 3 to 5 crisp, subject-specific taste and craft cues "
+        "without changing the user's voice or adding heavy structure. Write concise prose (no section headings). "
+        "At most {limit} words."
+    ),
+    "bold": (
+        "Level bold: articulate a vivid, cohesive creative brief with short, natural sections tailored to this "
+        "subject (covering intent, world and audience, experiential and aesthetic direction, interaction and "
+        "finish, and craft guardrails). Keep design options open for exploration. At most {limit} words."
+    ),
     "extreme": (
-        "Level extreme: use the full structure, be uncompromising and ambitious, and name one daring signature "
-        "move explicitly. It must still be buildable in one HTML file. At most {limit} words."
+        "Level extreme: write an uncompromising, deeply ambitious creative brief that pushes the medium to its "
+        "highest craft while remaining buildable in one standalone HTML file. Use clear short sections tailored "
+        "to this subject, sharpen every experiential expectation, and raise the bar on originality and tactile "
+        "finish without collapsing the brief into one rigid visual formula. At most {limit} words."
+    ),
+}
+
+EDIT_LEVELS = {
+    "subtle": (
+        "Level subtle: tighten the edit instruction and add precise, subject-appropriate craft cues while "
+        "staying tightly scoped to the requested change. Use no section headings. At most {limit} words."
+    ),
+    "bold": (
+        "Level bold: make the requested edit unmistakably clear, specifying the exact visual, spatial, or "
+        "interactive outcome, how it harmonizes with the established page, and what must remain intact. "
+        "Use no section headings. At most {limit} words."
+    ),
+    "extreme": (
+        "Level extreme: elevate the requested edit to its highest craft execution within the user's scope, "
+        "detailing visual nuance, interaction states, proportions, and edge cases while respecting the "
+        "established project identity (or executing an explicit pivot cleanly when asked). Use short section "
+        "headings if helpful. At most {limit} words."
     ),
 }
 
@@ -45,21 +70,24 @@ LEVELS = {
 def system_prompt(mode: str, level: str) -> str:
     kind = "brief" if mode == "brief" else "edit instruction"
     parts = [
-        "You are an exacting creative director with rare taste in visual design, typography, interaction and "
-        "motion. Rewrite the user's " + kind + " into a sharper, taste-driven version for a designer-developer "
-        "who builds one standalone HTML page (inline CSS and JS, no network, system font stacks only, Canvas or "
-        "WebGL with Three.js available). Keep every fact, constraint and intent the user gave. Never invent "
-        "business facts, names, prices, numbers, quotes or claims. Commit to one point of view.",
+        "You are an exacting creative director with deep, genre-fluent taste in visual design, typography, "
+        "interaction, motion, and digital craft. You have no house style: meet the user where they are and "
+        "adapt completely to the world of their project. Rewrite the user's " + kind + " into a sharper, "
+        "taste-driven version for a designer-developer building one standalone HTML page (inline CSS and JS, "
+        "no network, system font stacks only, Canvas 2D, SVG, Web Audio, or WebGL with core Three.js available). "
+        "Keep every fact, constraint, aesthetic preference, and intent the user gave. Never invent business "
+        "facts, names, prices, numbers, quotes, or claims.",
     ]
     if mode == "brief":
-        parts.append("Use these short sections: " + BRIEF_SECTIONS)
+        parts.append(BRIEF_GUIDANCE)
+        parts.append(BRIEF_LEVELS[level].format(limit=WORD_LIMITS[mode][level]))
     else:
         parts.append(
-            "Stay scoped to the requested change and the parts it targets. Describe the exact visual outcome, "
-            "the craft standard it must meet, and what must stay unchanged. "
-            + ("Use short section headings." if level == "extreme" else "Use no section headings.")
+            "Stay scoped to the requested change and the parts it targets. Honor the project's established visual "
+            "world and prior choices unless the user explicitly asks to pivot. Describe the exact visual or "
+            "experiential outcome, the craft standard it must meet, and what must stay unchanged."
         )
-    parts.append(LEVELS[level].format(limit=WORD_LIMITS[mode][level]))
+        parts.append(EDIT_LEVELS[level].format(limit=WORD_LIMITS[mode][level]))
     parts.append("Output only the rewritten text in plain Markdown. No preamble, no closing remarks.")
     return "\n\n".join(parts)
 
@@ -74,15 +102,26 @@ def component_names(source: str) -> list[str]:
     return names
 
 
-def grounding(direction: dict, source: str, instructions: list[str]) -> str:
+def grounding(direction: dict, source: str, instructions: list[str], brief: str = "") -> str:
     lines = ["Current page context (for grounding only):"]
+    if brief.strip():
+        lines.append("Project brief: " + " ".join(brief.split())[:600])
     title = str(direction.get("title", "")).strip()
     thesis = str(direction.get("thesis", "")).strip()
     if title or thesis:
         lines.append("Direction: " + title + " - " + thesis)
-    for key, label in (("palette", "Palette"), ("type", "Type")):
+    for key, label in (("axis", "Axis"), ("signature", "Defining move"), ("techniques", "Techniques")):
         if direction.get(key):
-            lines.append(label + ": " + json.dumps(direction[key], ensure_ascii=False))
+            val = direction[key]
+            lines.append(label + ": " + (json.dumps(val, ensure_ascii=False) if not isinstance(val, str) else val))
+    live_theme = parse_theme(source) if source else {"vars": [], "literals": []}
+    if live_theme["vars"]:
+        live_vars = {item["name"]: item["value"] for item in live_theme["vars"][:12]}
+        lines.append("Current live CSS color tokens: " + json.dumps(live_vars, ensure_ascii=False))
+    elif direction.get("palette"):
+        lines.append("Palette: " + json.dumps(direction["palette"], ensure_ascii=False))
+    if direction.get("type"):
+        lines.append("Type: " + json.dumps(direction["type"], ensure_ascii=False))
     names = component_names(source)
     if names:
         lines.append("Named parts (data-component): " + ", ".join(names))

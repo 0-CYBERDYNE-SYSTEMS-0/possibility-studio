@@ -188,8 +188,10 @@ def test_invalid_changes_are_422(client, monkeypatch, change):
 
 
 def test_change_count_limit_and_origin(client, monkeypatch):
+    from studio.theme import MAX_CHANGES
+
     revision_id, _ = build_themed(client, monkeypatch)
-    many = [{"kind": "var", "name": "--ink", "value": "#222222"}] * 25
+    many = [{"kind": "var", "name": "--ink", "value": "#222222"}] * (MAX_CHANGES + 1)
     assert post(client, revision_id, many).status_code == 422
     assert post(client, revision_id, []).status_code == 422
     forbidden = client.post(

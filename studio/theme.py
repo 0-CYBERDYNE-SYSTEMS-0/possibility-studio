@@ -13,7 +13,7 @@ from .artifact import validate_html
 from .assets import render_assets
 from .store import connect, json_dump, json_load
 
-MAX_CHANGES = 24
+MAX_CHANGES = 64
 MAX_LITERALS = 24
 _HEX = r"#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{3,4})"
 _FUNC = r"(?:rgba?|hsla?|oklch)\(\s*[0-9A-Za-z.%,/+\s-]{1,60}\)"
@@ -28,11 +28,36 @@ _LITERAL = re.compile(
 )
 
 
-# Only scan CSS declaration values and numeric literals inside scripts.
+# Only scan CSS declaration values and color-like numeric literals inside scripts.
 _CSS_VALUE = re.compile(r"(?:^|[;{])\s*[\w-]+\s*:\s*([^;{}]+)")
 _STYLE = re.compile(r"<style\b[^>]*>(.*?)</style\s*>", re.I | re.S)
 _STYLE_ATTR = re.compile(r"\bstyle\s*=\s*([\"'])(.*?)\1", re.I | re.S)
 _SCRIPT = re.compile(r"<script\b[^>]*>(.*?)</script\s*>", re.I | re.S)
+_JS_NON_COLOR_BEFORE = re.compile(
+    r"(?:mulberry\w*|xorshift\w*|splitmix\w*|prng|rng|rnd|seed\w*|rand\w*|hash\w*|mask\w*|"
+    r"flag\w*|salt|nonce|magic|grain\w*|noise\w*|imul)\s*(?:[=(,]\s*)*$"
+    r"|(?:[&|^~]|<<|>>|>>>)\s*$",
+    re.I,
+)
+_JS_NON_COLOR_AFTER = re.compile(r"^\s*(?:[&|^]|<<|>>|>>>)")
+_JS_SEED_WORDS = frozenset({"c0ffee", "coffee", "5eed1a", "5eed00", "beef01", "beef00", "deadbe", "bada55", "feed00", "cafe00"})
+
+
+def _js_literal_is_color(source: str, match: re.Match) -> bool:
+    line_start = source.rfind("\n", 0, match.start()) + 1
+    before = source[max(line_start, match.start() - 48) : match.start()]
+    after = source[match.end() : match.end() + 12]
+    if _JS_NON_COLOR_BEFORE.search(before) or _JS_NON_COLOR_AFTER.search(after):
+        return False
+    digits = match.group("js").lower()
+    if digits in _JS_SEED_WORDS and not re.search(
+        r"(?:color|colour|tint|hex|bg|background|fill|stroke|emissive|specular|fog|light|sky|ground|palette)\b",
+        before,
+        re.I,
+    ):
+        return False
+    return True
+
 
 def _literal_matches(source: str):
     css_spans = []
@@ -44,8 +69,10 @@ def _literal_matches(source: str):
                          for m in _CSS_VALUE.finditer(block.group(2)))
     scripts = [m.span(1) for m in _SCRIPT.finditer(source)]
     for match in _LITERAL.finditer(source):
-        contexts = scripts if match.group("js") else css_spans
-        if any(start <= match.start() < end for start, end in contexts):
+        if match.group("js"):
+            if any(start <= match.start() < end for start, end in scripts) and _js_literal_is_color(source, match):
+                yield match
+        elif any(start <= match.start() < end for start, end in css_spans):
             yield match
 
 

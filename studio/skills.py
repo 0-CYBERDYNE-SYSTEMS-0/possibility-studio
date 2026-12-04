@@ -12,7 +12,7 @@ from .provider import ProviderError
 
 NAME_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 LANGUAGE_RE = re.compile(r"[A-Za-z0-9+#.-]{1,20}")
-COLOR_RE = re.compile(r"^(#[0-9a-fA-F]{3,8}|(?:rgb|rgba|hsl|hsla|oklch)\(.*\))$")
+COLOR_RE = re.compile(r"^(#[0-9a-fA-F]{3,8}|(?:rgb|rgba|hsl|hsla|oklch|oklab|lab|lch|color-mix)\(.*\))$")
 URL_RE = re.compile(r"https?://\S+")
 MAX_TEXT = 600
 MAX_SNIPPET_LINES = 40
@@ -27,9 +27,9 @@ SKILL_FORMAT = {
     "schema": {
         "type": "object",
         "properties": {
-            "name": {"type": "string"},
-            "description": {"type": "string"},
-            "goal": {"type": "string"},
+            "name": {"type": "string", "maxLength": 50},
+            "description": {"type": "string", "maxLength": 1000},
+            "goal": {"type": "string", "maxLength": 1500},
             "variables": {
                 "type": "array",
                 "minItems": 2,
@@ -37,15 +37,15 @@ SKILL_FORMAT = {
                 "items": {
                     "type": "object",
                     "properties": {
-                        "name": {"type": "string"},
-                        "meaning": {"type": "string"},
-                        "example": {"type": "string"},
+                        "name": {"type": "string", "maxLength": 600},
+                        "meaning": {"type": "string", "maxLength": 600},
+                        "example": {"type": "string", "maxLength": 600},
                     },
                     "required": ["name", "meaning", "example"],
                     "additionalProperties": False,
                 },
             },
-            "done_means": {"type": "array", "minItems": 4, "maxItems": 10, "items": {"type": "string"}},
+            "done_means": {"type": "array", "minItems": 4, "maxItems": 10, "items": {"type": "string", "maxLength": 600}},
             "steps": {
                 "type": "array",
                 "minItems": 4,
@@ -53,9 +53,9 @@ SKILL_FORMAT = {
                 "items": {
                     "type": "object",
                     "properties": {
-                        "do": {"type": "string"},
-                        "expect": {"type": "string"},
-                        "if_not": {"type": "string"},
+                        "do": {"type": "string", "maxLength": 600},
+                        "expect": {"type": "string", "maxLength": 600},
+                        "if_not": {"type": "string", "maxLength": 600},
                     },
                     "required": ["do", "expect", "if_not"],
                     "additionalProperties": False,
@@ -67,7 +67,10 @@ SKILL_FORMAT = {
                 "maxItems": 12,
                 "items": {
                     "type": "object",
-                    "properties": {"choice": {"type": "string"}, "reason": {"type": "string"}},
+                    "properties": {
+                        "choice": {"type": "string", "maxLength": 600},
+                        "reason": {"type": "string", "maxLength": 600},
+                    },
                     "required": ["choice", "reason"],
                     "additionalProperties": False,
                 },
@@ -78,21 +81,24 @@ SKILL_FORMAT = {
                 "maxItems": 12,
                 "items": {
                     "type": "object",
-                    "properties": {"avoid": {"type": "string"}, "because": {"type": "string"}},
+                    "properties": {
+                        "avoid": {"type": "string", "maxLength": 600},
+                        "because": {"type": "string", "maxLength": 600},
+                    },
                     "required": ["avoid", "because"],
                     "additionalProperties": False,
                 },
             },
-            "verify": {"type": "array", "minItems": 1, "maxItems": 6, "items": {"type": "string"}},
+            "verify": {"type": "array", "minItems": 1, "maxItems": 6, "items": {"type": "string", "maxLength": 600}},
             "snippets": {
                 "type": "array",
                 "maxItems": 3,
                 "items": {
                     "type": "object",
                     "properties": {
-                        "purpose": {"type": "string"},
-                        "language": {"type": "string"},
-                        "code": {"type": "string"},
+                        "purpose": {"type": "string", "maxLength": 600},
+                        "language": {"type": "string", "maxLength": 20},
+                        "code": {"type": "string", "maxLength": 3000},
                     },
                     "required": ["purpose", "language", "code"],
                     "additionalProperties": False,
@@ -109,8 +115,12 @@ SKILL_FORMAT = {
 
 TECHNIQUES = (
     (("THREE.", "WebGLRenderer"), "Three.js WebGL scene"),
+    (("ShaderMaterial", "fragmentShader"), "Custom WebGL shaders"),
     (("GLTFLoader",), "GLTF model loading"),
     (("getContext(",), "Canvas drawing"),
+    (("AudioContext", "webkitAudioContext"), "Web Audio synthesis"),
+    (("<feTurbulence", "<filter"), "SVG filters"),
+    (("perspective(", "preserve-3d"), "CSS 3D transforms"),
     (("<video",), "Video"),
     (("requestAnimationFrame",), "Animation loop"),
     (("IntersectionObserver",), "Scroll reveal"),
@@ -134,10 +144,14 @@ def _common(pattern: str, source: str, limit: int, skip: tuple[str, ...] = ("non
     return [value for value, _ in counts.most_common(limit)]
 
 
+_STYLE_BLOCK_RE = re.compile(r"<style\b[^>]*>(.*?)</style\s*>", re.I | re.S)
+
+
 def analyze_source(source: str) -> dict[str, Any]:
+    style_text = "\n".join(m.group(1) for m in _STYLE_BLOCK_RE.finditer(source)) or source
     palette: list[tuple[str, str]] = []
     seen: set[str] = set()
-    for name, value in re.findall(r"(--[\w-]+)\s*:\s*([^;}]+)", source):
+    for name, value in re.findall(r"(--[\w-]+)\s*:\s*([^;}]+)", style_text):
         value = _squash(value)
         if name in seen or not COLOR_RE.match(value):
             continue
@@ -146,7 +160,7 @@ def analyze_source(source: str) -> dict[str, Any]:
         if len(palette) == 12:
             break
     fonts: list[str] = []
-    for value in re.findall(r"(?:font-family|--font-[\w-]+)\s*:\s*([^;}]+)", source):
+    for value in re.findall(r"(?:font-family|--font-[\w-]+)\s*:\s*([^;}]+)", style_text):
         value = _squash(re.sub(r"!important", "", value))
         if value and not value.startswith("var(") and value not in fonts:
             fonts.append(value)
@@ -161,8 +175,8 @@ def analyze_source(source: str) -> dict[str, Any]:
     return {
         "palette": palette,
         "fonts": fonts,
-        "radii": _common(r"border-radius\s*:\s*([^;}]+)", source, 3),
-        "shadows": _common(r"box-shadow\s*:\s*([^;}]+)", source, 3),
+        "radii": _common(r"border-radius\s*:\s*([^;}]+)", style_text, 3),
+        "shadows": _common(r"box-shadow\s*:\s*([^;}]+)", style_text, 3),
         "techniques": [label for needles, label in TECHNIQUES if any(item in source for item in needles)],
         "components": components,
     }
@@ -347,9 +361,21 @@ def render_lineage_md(brief: str, instructions: list[str]) -> str:
     return "\n\n".join(parts) + "\n"
 
 
+_FENCED_BLOCK_RE = re.compile(r"(`{3,})[^\n]*\n.*?\n\1", re.S)
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "0.0.0.0"})
+_AUTH_HEADER_RE = re.compile(r"(?i)\bauthorization\s*:|\bbearer\s+[A-Za-z0-9._~+/=-]{8,}")
+
+
 def leaks_source(text: str, source: str) -> bool:
     normalized_source = _squash(source)
-    normalized = _squash(text)
+    # Exclude allowed fenced snippet blocks inside "## Snippets" so short focused code excerpts do not false-positive.
+    stripped = text
+    snippets_match = re.search(r"(?m)^## Snippets\b.*?(?=^## |\Z)", text, re.S)
+    if snippets_match:
+        section = snippets_match.group(0)
+        cleaned_section = _FENCED_BLOCK_RE.sub("", section)
+        stripped = text[: snippets_match.start()] + cleaned_section + text[snippets_match.end() :]
+    normalized = _squash(stripped)
     if len(normalized_source) < LEAK_WINDOW or len(normalized) < LEAK_WINDOW:
         return False
     windows = {
@@ -363,13 +389,14 @@ def leaks_source(text: str, source: str) -> bool:
 
 
 def secret_markers(api_key: str, provider_url: str, data_dir: Path) -> list[str]:
-    markers = [api_key, urlsplit(provider_url).hostname or "", str(data_dir), str(data_dir.resolve()), "/Users/"]
+    host = (urlsplit(provider_url).hostname or "").lower()
+    host_marker = "" if host in _LOOPBACK_HOSTS else host
+    markers = [api_key, host_marker, str(data_dir), str(data_dir.resolve()), "/Users/"]
     return [item for item in dict.fromkeys(markers) if item]
 
 
 def has_secret(text: str, markers: list[str]) -> bool:
-    lowered = text.lower()
-    return "authorization" in lowered or "bearer " in lowered or any(item in text for item in markers)
+    return bool(_AUTH_HEADER_RE.search(text)) or any(item in text for item in markers)
 
 
 def scrub_secret_lines(text: str, markers: list[str]) -> str:

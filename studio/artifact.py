@@ -118,6 +118,7 @@ PREVIEW_INSPECTOR = """
     if (event.data.type === "possibility-studio-theme") applyTheme(event.data);
   });
   addEventListener("mousemove", (event) => { if (on && event.target.nodeType === 1) mark(event.target); }, true);
+  addEventListener("mouseleave", () => { if (outline) outline.style.display = "none"; });
   addEventListener("click", (event) => {
     if (!on || event.target.nodeType !== 1) return;
     event.preventDefault();
@@ -125,8 +126,17 @@ PREVIEW_INSPECTOR = """
     send(describe(event.target));
   }, true);
   addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && on) send({ type: "possibility-studio-inspect-exit" });
+    if (event.key === "Escape") {
+      if (on) send({ type: "possibility-studio-inspect-exit" });
+      else send({ type: "possibility-studio-escape" });
+    }
     if (event.altKey && event.code === "KeyI") send({ type: "possibility-studio-inspect-toggle" });
+    if (!event.altKey && !event.ctrlKey && !event.metaKey && event.key.toLowerCase() === "f") {
+      const tag = (event.target && event.target.tagName || "").toLowerCase();
+      if (tag !== "input" && tag !== "textarea" && tag !== "select" && !(event.target && event.target.isContentEditable)) {
+        send({ type: "possibility-studio-focus-toggle" });
+      }
+    }
   }, true);
 })();
 </script>
@@ -202,9 +212,12 @@ def validate_html(source: str, *, allowed_asset_ids: set[str] | None = None) -> 
         raise ValueError("External scripts are not allowed in a standalone prototype.")
     if re.search(r"(?is)<link\b[^>]*\bhref\s*=", cleaned):
         raise ValueError("External linked resources are not allowed in a standalone prototype.")
-    if re.search(r"(?is)@import\b", cleaned):
+    style_blocks = [m.group(1) for m in re.finditer(r"(?is)<style\b[^>]*>(.*?)</style\s*>", cleaned)]
+    style_blocks.extend(m.group(2) for m in re.finditer(r'(?is)\bstyle\s*=\s*(["\'])(.*?)\1', cleaned))
+    css_surface = "\n".join(style_blocks)
+    if re.search(r"(?is)@import\b", css_surface):
         raise ValueError("External CSS imports are not allowed in a standalone prototype.")
-    for match in re.finditer(r"(?is)\burl\(\s*(['\"]?)(.*?)\1\s*\)", cleaned):
+    for match in re.finditer(r"(?is)\burl\(\s*(['\"]?)(.*?)\1\s*\)", css_surface):
         target = match.group(2).strip().lower()
         asset_match = re.fullmatch(r"studio-asset:([0-9a-f-]{36})", target)
         asset_allowed = bool(
@@ -214,12 +227,13 @@ def validate_html(source: str, *, allowed_asset_ids: set[str] | None = None) -> 
         )
         if not target.startswith(("data:", "blob:", "#")) and not asset_allowed:
             raise ValueError("External CSS resources are not allowed in a standalone prototype.")
+    script_surface = "\n".join(m.group(1) for m in re.finditer(r"(?is)<script\b[^>]*>(.*?)</script\s*>", cleaned))
     if re.search(
         r"(?i)\b(?:fetch|XMLHttpRequest|WebSocket|EventSource|sendBeacon|importScripts)\b",
-        cleaned,
+        script_surface,
     ):
         raise ValueError("Network-capable browser APIs are not allowed in a standalone prototype.")
-    if re.search(r"(?i)(?:window|document|self)\s*\.\s*location\b|\blocation\s*\.\s*(?:assign|replace)\b", cleaned):
+    if re.search(r"(?i)(?:window|document|self)\s*\.\s*location\b|\blocation\s*\.\s*(?:assign|replace)\b", script_surface):
         raise ValueError("Programmatic frame navigation is not allowed in a standalone prototype.")
     parser = _PolicyParser(allowed_asset_ids or set())
     try:
@@ -235,10 +249,20 @@ def validate_html(source: str, *, allowed_asset_ids: set[str] | None = None) -> 
 
 
 def preview_html(source: str) -> str:
-    return re.sub(
+    injection = PREVIEW_MONITOR + PREVIEW_INSPECTOR
+    updated = re.sub(
         r"(?i)(<head\b[^>]*>)",
-        lambda match: match.group(1) + PREVIEW_MONITOR + PREVIEW_INSPECTOR,
+        lambda match: match.group(1) + injection,
         source,
         count=1,
     )
+    if updated != source:
+        return updated
+    updated = re.sub(
+        r"(?i)(<body\b[^>]*>)",
+        lambda match: injection + match.group(1),
+        source,
+        count=1,
+    )
+    return updated if updated != source else injection + source
 
