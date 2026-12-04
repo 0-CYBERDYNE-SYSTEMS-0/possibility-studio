@@ -365,11 +365,20 @@
       const list = node("ul", "board-swatches");
       colors.forEach((color, index) => {
         const item = node("li", "board-swatch");
+        item.tabIndex = 0;
+        item.setAttribute("role", "button");
         item.style.animationDelay = index * 55 + "ms";
         const chip = node("span", "board-chip");
         chip.style.backgroundColor = color.value;
         item.title = color.name + " " + color.value;
+        item.setAttribute("aria-label", "Edit color " + color.name + " " + color.value);
         item.dataset.value = color.value.toLowerCase();
+        item.addEventListener("keydown", (event) => {
+          if (event.key === "Enter" || event.key === " ") {
+            event.preventDefault();
+            item.click();
+          }
+        });
         item.append(chip, node("b", "", color.name), node("code", "", color.value));
         list.append(item);
       });
@@ -458,12 +467,13 @@
 
     function drawComponents(components) {
       const vp = viewport();
+      const visible = components.filter((item) => !/^(?:skip[-_]?link|sr[-_]?only)$/i.test(item.name));
       const keep = new Set();
-      const done = components.filter((item) => item.done).length;
-      view.count.textContent = components.length ? done + (mode === "saved" ? "" : " of " + components.length + " finished") : "";
-      view.empty.hidden = components.length > 0;
+      const done = visible.filter((item) => item.done).length;
+      view.count.textContent = visible.length ? done + (mode === "saved" ? "" : " of " + visible.length + " finished") : "";
+      view.empty.hidden = visible.length > 0;
       const now = Date.now();
-      components.forEach((component, order) => {
+      visible.forEach((component, order) => {
         keep.add(component.key);
         let tile = tiles.get(component.key);
         if (!tile) {
@@ -642,8 +652,10 @@
       frame.style.width = vp.w + "px";
       frame.style.height = pageHeight + "px";
       view.pageView.style.aspectRatio = vp.w + " / " + pageHeight;
+      view.pageView.dataset.vw = String(vp.w);
       const scale = (view.pageView.clientWidth || 300) / vp.w;
       frame.style.transform = "scale(" + scale + ")";
+      resizer.observe(view.pageView);
       frame.addEventListener("load", () => {
         try {
           if (page.follow) frame.contentWindow.scrollTo(0, frame.contentDocument.documentElement.scrollHeight);
@@ -799,7 +811,13 @@
         if (view && mode === "live" && (!lastResult || lastResult.phase === "plan")) drawPhases("plan");
       },
       refit() {
-        if (view && lastResult) drawComponents(lastResult.components);
+        if (!view) return;
+        if (lastResult) drawComponents(lastResult.components);
+        const pw = Number(view.pageView.dataset.vw || 0);
+        const pf = view.pageView.querySelector(".board-page-frame");
+        if (pw && pf && view.pageView.clientWidth) {
+          pf.style.transform = "scale(" + (view.pageView.clientWidth / pw) + ")";
+        }
       },
       get active() { return Boolean(view) && mode === "live"; },
     };

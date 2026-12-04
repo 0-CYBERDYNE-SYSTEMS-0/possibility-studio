@@ -4,6 +4,8 @@
   const $ = (selector, root = document) => root.querySelector(selector);
   const state = {
     settings: { ready: false, key_configured: false },
+    health: null,
+    projects: [],
     providerModels: [],
     modelItems: [],
     combos: [],
@@ -13,6 +15,8 @@
     projectId: null,
     activeAlternativeId: null,
     activeRevisionId: null,
+    activeOperationId: null,
+    autoImproveWatched: new Set(),
     revision: null,
     busy: false,
     showDirections: false,
@@ -27,6 +31,9 @@
     directionsStream: null,
     clearKeyNext: false,
     toastTimer: null,
+    deleteArmed: false,
+    viewportMode: "fill",
+    viewportFlipped: false,
   };
 
   const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -57,8 +64,17 @@
     const type = response.headers.get("content-type") || "";
     const payload = type.includes("application/json") ? await response.json() : await response.text();
     if (!response.ok) {
-      const message = payload && typeof payload === "object" ? payload.detail : "";
-      throw new Error(message || "The studio request failed (" + response.status + ").");
+      let message = payload && typeof payload === "object" ? payload.detail : "";
+      if (payload && typeof payload === "object" && Array.isArray(payload.errors) && payload.errors.length) {
+        const details = payload.errors
+          .map((item) => [item.field, item.problem].filter(Boolean).join(" "))
+          .filter(Boolean)
+          .join("; ");
+        if (details) message = (message ? message + " " : "") + details;
+      }
+      const err = new Error(message || "The studio request failed (" + response.status + ").");
+      err.status = response.status;
+      throw err;
     }
     return payload;
   }
@@ -81,15 +97,35 @@
     const toast = $("#toast");
     toast.textContent = message;
     toast.hidden = false;
+    if (typeof toast.showPopover === "function") {
+      try { toast.hidePopover(); } catch { /* not open */ }
+      try { toast.showPopover(); } catch { /* fallback to normal flow */ }
+    }
     clearTimeout(state.toastTimer);
-    state.toastTimer = setTimeout(() => { toast.hidden = true; }, 4200);
+    state.toastTimer = setTimeout(() => {
+      if (typeof toast.hidePopover === "function") {
+        try { toast.hidePopover(); } catch { /* ignore */ }
+      }
+      toast.hidden = true;
+    }, 4200);
+  }
+
+  function bindBackdropClose(dialog) {
+    let downOnBackdrop = false;
+    dialog.addEventListener("pointerdown", (event) => {
+      downOnBackdrop = event.target === dialog;
+    });
+    dialog.addEventListener("click", (event) => {
+      if (downOnBackdrop && event.target === dialog) dialog.close();
+      downOnBackdrop = false;
+    });
   }
 
   function setBusy(busy, epoch = state.viewEpoch) {
     if (epoch !== state.viewEpoch) return;
     state.busy = busy;
     document.body.classList.toggle("is-busy", busy);
-    document.querySelectorAll(".card-choose, #first-explore, #create-project-form button, #explore-form button, #refine-form button, .next-step, .history-retry").forEach((button) => {
+    document.querySelectorAll(".card-choose, #first-explore, #create-project-form button, #explore-form button, #refine-form button, #focus-bar button[type='submit'], .next-step, .history-retry").forEach((button) => {
       button.disabled = busy;
       button.setAttribute("aria-disabled", String(busy));
     });
@@ -192,6 +228,13 @@
     $("#activity-spinner").hidden = !active;
     $("#activity-symbol").textContent = activity.status === "ready" ? "✓"
       : ["failed", "interrupted"].includes(activity.status) ? "!" : "";
+    const cancelBtn = $("#activity-cancel");
+    if (cancelBtn) {
+      const cancellable = Boolean(activity.operationId && ["queued", "running"].includes(activity.status));
+      cancelBtn.hidden = !cancellable;
+      cancelBtn.disabled = false;
+      state.activeOperationId = cancellable ? activity.operationId : null;
+    }
     refreshActivityElapsed(activity);
 
     if (active && activity.createdAtMs !== null && state.activityTimer === null) {
@@ -246,6 +289,7 @@
     }
     setActivity({
       key: "operation:" + projectId + ":" + operation.id,
+      operationId: operation.id,
       status: operation.status === "succeeded" ? "ready" : operation.status,
       title,
       detail,
@@ -527,31 +571,28 @@
     }
   }
 
-  async function loadProjects() {
-    const { projects } = await api("/api/projects");
+  function renderProjectNav(filterText = "") {
+    const projects = state.projects || [];
     const nav = $("#project-list");
     nav.replaceChildren();
-    $("#recent-list").replaceChildren();
-    $("#recent-wrap").hidden = projects.length === 0;
-    if (projects.length === 0) {
+    const query = filterText.trim().toLowerCase();
+    const filtered = query
+      ? projects.filter((p) => (p.title + " " + (p.brief || "")).toLowerCase().includes(query))
+      : projects;
+    if (!filtered.length) {
       const empty = document.createElement("p");
       empty.className = "rail-empty";
-      empty.textContent = "Your studies will gather here.";
+      empty.textContent = projects.length ? "No matching studies." : "Your studies will gather here.";
       nav.append(empty);
       return;
     }
-    for (const project of projects.slice(0, 6)) {
-      const recent = makeButton("project-list-item", "", () => openProject(project.id));
-      const recentName = document.createElement("span");
-      recentName.className = "project-name";
-      recentName.textContent = project.title;
-      recent.append(recentName);
-      $("#recent-list").append(recent);
-    }
-    for (const project of projects) {
+    for (const project of filtered) {
       const button = document.createElement("button");
       button.type = "button";
-      button.className = "project-list-item" + (project.id === state.projectId ? " active" : "");
+      const running = Number(project.active_operations || 0) > 0;
+      button.className = "project-list-item"
+        + (project.id === state.projectId ? " active" : "")
+        + (running ? " is-running" : "");
       button.setAttribute("aria-current", project.id === state.projectId ? "page" : "false");
       const pin = document.createElement("span");
       pin.className = "project-pin";
@@ -561,11 +602,35 @@
       name.textContent = project.title;
       const count = document.createElement("span");
       count.className = "project-count";
-      count.textContent = String(project.alternative_count).padStart(2, "0");
+      const revs = Number(project.revision_count ?? project.alternative_count ?? 0);
+      count.textContent = running ? "…" : (revs ? revs + "v" : "—");
+      count.title = running ? "Work in progress" : (revs + (revs === 1 ? " version" : " versions"));
       button.append(pin, name, count);
       button.addEventListener("click", () => openProject(project.id));
       nav.append(button);
     }
+  }
+
+  async function loadProjects() {
+    const { projects } = await api("/api/projects");
+    state.projects = Array.isArray(projects) ? projects : [];
+    $("#recent-list").replaceChildren();
+    $("#recent-wrap").hidden = state.projects.length === 0;
+    for (const project of state.projects.slice(0, 6)) {
+      const recent = makeButton("project-list-item", "", () => openProject(project.id));
+      const recentName = document.createElement("span");
+      recentName.className = "project-name";
+      recentName.textContent = project.title;
+      const revs = Number(project.revision_count ?? 0);
+      const when = relativeTime(project.updated_at);
+      const meta = document.createElement("span");
+      meta.className = "recent-meta";
+      meta.textContent = [revs ? revs + (revs === 1 ? " version" : " versions") : "Directions only", when].filter(Boolean).join(" · ");
+      recent.append(recentName, meta);
+      $("#recent-list").append(recent);
+    }
+    const searchInput = $("#project-search");
+    renderProjectNav(searchInput ? searchInput.value : "");
   }
 
   function drawDirections() {
@@ -652,6 +717,16 @@
       arrow.setAttribute("aria-hidden", "true");
       choose.append(text, arrow);
       footer.append(choose);
+      const builtAlt = (state.project && state.project.alternatives || []).find(
+        (alt) => alt.direction && (alt.direction.id === direction.id || alt.direction.title === direction.title)
+          && Array.isArray(alt.revisions) && alt.revisions.length > 0
+      );
+      if (builtAlt) {
+        const badge = document.createElement("span");
+        badge.className = "card-built-badge";
+        badge.textContent = "Built · " + builtAlt.revisions.length + "v";
+        footer.append(badge);
+      }
     } else {
       card.classList.add("is-streamed");
       const wait = document.createElement("span");
@@ -956,7 +1031,6 @@
       }
     }
     const implemented = requirements.filter((item) => item.status === "implemented").length;
-    $("#open-details").classList.toggle("has-issue", status === "failed");
     $("#panel-tab-report").classList.toggle("has-issue", status === "failed");
     $("#report-summary").textContent = requirements.length
       ? implemented + " of " + requirements.length + " requirements reported · browser checks " + (checks ? statusLabel : "unavailable")
@@ -972,6 +1046,31 @@
     if (document.body.dataset.view !== "shape") setFocus(false);
   }
 
+  function formatBriefPreview(brief) {
+    return String(brief || "").replace(/^#{1,6}\s+/gm, "").trim();
+  }
+
+  function populateDetailsDialog() {
+    const project = state.project;
+    if (!project) return;
+    $("#details-project-title").value = project.title || "";
+    $("#details-project-brief").value = project.brief || "";
+    $("#details-error").hidden = true;
+    state.deleteArmed = false;
+    $("#delete-project-button").textContent = "Delete study";
+    const alt = state.activeAlternativeId
+      ? (project.alternatives || []).find((a) => a.id === state.activeAlternativeId)
+      : null;
+    const dirBox = $("#details-direction");
+    if (alt && alt.direction) {
+      $("#details-direction-title").textContent = alt.direction.title || "";
+      $("#details-direction-thesis").textContent = alt.direction.thesis || "";
+      dirBox.hidden = false;
+    } else {
+      dirBox.hidden = true;
+    }
+  }
+
   function showProject() {
     const project = state.project;
     syncView();
@@ -979,9 +1078,11 @@
     $("#project-view").hidden = !project;
     if (!project) return;
     $("#active-project-title").textContent = project.title;
-    $("#active-project-brief").textContent = project.brief;
+    const canvasTitle = $("#canvas-project-title");
+    if (canvasTitle) canvasTitle.textContent = project.title;
+    $("#active-project-brief").textContent = formatBriefPreview(project.brief);
     $("#active-project-brief").classList.remove("is-open");
-    $("#active-project-brief").title = "Show the full brief";
+    $("#active-project-brief").title = "Click to expand or collapse the full brief";
     $("#project-reference-label").textContent = project.reference_url ? "· visual reference attached" : "";
     const reference = $("#reference-preview");
     reference.hidden = !project.reference_url;
@@ -1031,13 +1132,11 @@
     setBanner("Opening this study…", false, true, epoch);
     showProject();
     try {
-      localStorage.setItem("studio-project-id", projectId);
+      savePref("studio-project-id", projectId);
       const project = await api("/api/projects/" + encodeURIComponent(projectId));
       if (epoch !== state.viewEpoch || state.projectId !== projectId) return;
       state.project = project;
-      const assets = await api("/api/projects/" + encodeURIComponent(projectId) + "/assets");
-      if (epoch !== state.viewEpoch || state.projectId !== projectId) return;
-      state.project.assets = Array.isArray(assets.assets) ? assets.assets : [];
+      state.project.assets = Array.isArray(project.assets) ? project.assets : [];
       showProject();
       $("#board-panel").hidden = true;
       $("#preview-empty").hidden = false;
@@ -1076,6 +1175,12 @@
       }
     } catch (error) {
       if (epoch === state.viewEpoch && state.projectId === projectId) {
+        if (error.status === 404) {
+          try { localStorage.removeItem("studio-project-id"); } catch { /* ignore */ }
+          showWelcome();
+          showToast("That study could not be found.");
+          return;
+        }
         setActivity({
           key: "open-failed:" + projectId,
           status: "failed",
@@ -1133,24 +1238,35 @@
       $("#preview-error").hidden = true;
       drawRevisionReport(revision);
       renderSuggestions(revision);
+      const alt = state.project && (state.project.alternatives || []).find((a) => a.id === revision.alternative_id);
+      const revList = alt && Array.isArray(alt.revisions) ? alt.revisions : [];
+      const revIdx = revList.findIndex((r) => r.id === revision.id);
+      const vNum = revIdx >= 0 ? revList.length - revIdx : null;
+      const vPrefix = vNum ? "v" + vNum + " · " : "";
       $("#revision-label").textContent = shortText(
-        revision.instruction ? "Refinement · " + revision.instruction : "Starting prototype",
-        72,
+        vPrefix + (revision.instruction ? revision.instruction : "Starting prototype"),
+        76,
       );
-      $("#revision-model").textContent = revision.model || "Configured provider";
-      $("#source-code").textContent = revision.source_html;
+      $("#revision-model").textContent = revision.model
+        || (String(revision.instruction || "").startsWith("Colors:") ? "Color edit" : "Local edit");
+      const rawHtml = revision.source_html || "";
+      $("#source-code").textContent = rawHtml;
       $("#source-code").dataset.lit = "";
+      const sizeEl = $("#source-size");
+      if (sizeEl) {
+        const kb = (new Blob([rawHtml]).size / 1024).toFixed(1);
+        const lines = rawHtml ? rawHtml.split("\n").length : 0;
+        sizeEl.textContent = kb + " KB · " + lines + " lines";
+      }
       if (!$("#source-panel").hidden) highlightSource();
       clearTargets();
+      if (state.setInspecting) state.setInspecting(false);
       $("#prototype-frame").src = revision.preview_url + "?v=" + encodeURIComponent(revision.created_at);
       $("#export-link").href = revision.export_url;
       state.review = null;
       $("#review-chip").hidden = true;
       loadReview(revision.id);
-      $("#preview-tab").classList.add("active");
-      $("#preview-tab").setAttribute("aria-selected", "true");
-      $("#source-tab").classList.remove("active");
-      $("#source-tab").setAttribute("aria-selected", "false");
+      switchView("preview");
       if (refreshHistory && state.projectId) {
         const refreshed = await api("/api/projects/" + encodeURIComponent(projectId));
         if (!isCurrent()) return;
@@ -1178,6 +1294,11 @@
     let createdProject = null;
     let initialAssetUploadStarted = false;
     try {
+      if (!state.settings.ready) {
+        showToast("Configure a provider and model first, then generate directions.");
+        await openSettings();
+        return;
+      }
       if (file && file.size > 10 * 1024 * 1024) throw new Error("The reference image is larger than 10 MB.");
       const brief = $("#project-brief").value.trim();
       if (!brief) throw new Error("Add a short creative brief first.");
@@ -1639,6 +1760,7 @@
       showToast("Wait for this setup to finish before changing studies.");
       return;
     }
+    setFocus(false);
     detachWatchers();
     const epoch = ++state.viewEpoch;
     setActivity(null, epoch);
@@ -1650,7 +1772,7 @@
     state.revision = null;
     state.activeAlternativeId = null;
     state.showDirections = false;
-    localStorage.removeItem("studio-project-id");
+    try { localStorage.removeItem("studio-project-id"); } catch { /* ignore */ }
     syncView();
     $("#welcome-view").hidden = false;
     $("#project-view").hidden = true;
@@ -1671,17 +1793,21 @@
   function fillModelList() {
     const preset = presetById($("#provider-preset").value);
     const suggested = preset ? preset.models : [];
-    const names = new Map(state.providerModels.map((model) => [model.id, model.name || ""]));
+    const byId = new Map(state.providerModels.map((model) => [model.id, model]));
     const rest = state.providerModels
       .filter((model) => !suggested.includes(model.id))
       .map((model) => ({
         value: model.id,
         label: model.name || model.id,
         group: model.id.includes("/") ? model.id.split("/")[0] : "Models",
+        vision: Boolean(model.vision),
       }))
       .sort((a, b) => a.group.localeCompare(b.group) || a.label.localeCompare(b.label));
     state.modelItems = [
-      ...suggested.map((id) => ({ value: id, label: names.get(id) || id, group: "Suggested" })),
+      ...suggested.map((id) => {
+        const meta = byId.get(id);
+        return { value: id, label: (meta && meta.name) || id, group: "Suggested", vision: Boolean(meta && meta.vision) };
+      }),
       ...rest,
     ];
     state.combos.forEach((combo) => combo.refresh());
@@ -1723,6 +1849,12 @@
         option.classList.toggle("is-current", item.value === input.value.trim());
         const name = document.createElement("b");
         name.textContent = item.label;
+        if (item.vision) {
+          const badge = document.createElement("span");
+          badge.className = "combo-vision";
+          badge.textContent = "vision";
+          name.append(badge);
+        }
         option.append(name);
         if (item.label !== item.value) {
           const id = document.createElement("small");
@@ -1826,28 +1958,74 @@
         close();
       }
     });
-    return { refresh() { if (!list.hidden) render(); } };
+    return {
+      refresh() { if (!list.hidden) render(); },
+      close,
+      isOpen() { return !list.hidden; },
+    };
   }
 
-  async function loadProviderModels() {
+  async function loadProviderModels(forceRefresh = false) {
     const url = $("#provider-url").value.trim();
     const hint = $("#provider-model-hint");
+    const urlHint = $("#provider-url-hint");
+    const refreshBtn = $("#refresh-models");
     state.providerModels = [];
     fillModelList();
+    urlHint.hidden = true;
     hint.textContent = url ? "Loading this provider's models…" : "";
     if (!url) return;
+    if (refreshBtn) refreshBtn.disabled = true;
     let result;
     try {
-      result = await api("/api/provider-models?url=" + encodeURIComponent(url));
+      const key = $("#provider-key").value.trim();
+      result = await api("/api/provider-models", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          provider_url: url,
+          api_key: key || null,
+          refresh: Boolean(forceRefresh),
+        }),
+      });
     } catch (error) {
-      result = { models: [], detail: error.message };
+      result = { models: [], error: error.message };
+    } finally {
+      if (refreshBtn) refreshBtn.disabled = false;
     }
     if ($("#provider-url").value.trim() !== url) return;
-    state.providerModels = result.models;
+    if (result.normalized_url && result.normalized_url !== url) {
+      urlHint.textContent = "Will connect to " + result.normalized_url;
+      urlHint.hidden = false;
+    }
+    state.providerModels = result.models || [];
     fillModelList();
-    hint.textContent = result.models.length
-      ? result.models.length + " models from this provider. Type to search."
-      : result.detail || "The provider's model list is unavailable. Type a model ID.";
+    hint.textContent = state.providerModels.length
+      ? state.providerModels.length + " models from this provider. Type to search."
+      : result.error || result.detail || "The provider's model list is unavailable. Type a model ID.";
+  }
+
+  function syncTokenPresets() {
+    const current = Number.parseInt($("#code-max-tokens").value, 10);
+    document.querySelectorAll(".token-preset").forEach((button) => {
+      button.classList.toggle("is-active", Number(button.dataset.tokens) === current);
+    });
+  }
+
+  async function loadHealthStatus() {
+    const note = $("#settings-browser-status");
+    if (!note) return;
+    try {
+      state.health = await api("/api/health");
+      if (state.health.browser_checks_available) {
+        note.textContent = "Headless browser checks and screenshots are ready on this machine.";
+      } else {
+        note.textContent = "Headless browser checks unavailable. Install Playwright Chromium to enable automatic repair and visual reviews.";
+      }
+      note.hidden = false;
+    } catch {
+      note.hidden = true;
+    }
   }
 
   function selectPreset() {
@@ -1856,21 +2034,40 @@
     if (preset && preset.models.length && !preset.models.includes(selectedModel())) {
       $("#provider-model").value = preset.models[0];
     }
-    loadProviderModels();
+    $("#settings-test-result").hidden = true;
+    loadProviderModels(false);
   }
 
   function fillSettingsForm() {
     const presets = state.settings.presets || [];
     $("#provider-preset").replaceChildren(...presets.map((preset) => new Option(preset.label, preset.id)));
-    const match = presets.find((preset) => preset.url && preset.url === state.settings.provider_url);
-    $("#provider-preset").value = match ? match.id : "custom";
-    $("#provider-model").value = state.settings.model || "";
+    const savedUrl = state.settings.provider_url || "";
+    const match = presets.find((preset) => preset.url && preset.url === savedUrl);
+    if (!savedUrl && presets.length) {
+      const starter = presets.find((preset) => preset.id === "openrouter") || presets.find((preset) => preset.url) || presets[0];
+      $("#provider-preset").value = starter.id;
+      $("#provider-url").value = starter.url || "";
+      $("#provider-model").value = state.settings.model || (starter.models && starter.models[0]) || "";
+    } else {
+      $("#provider-preset").value = match ? match.id : "custom";
+      $("#provider-url").value = savedUrl;
+      $("#provider-model").value = state.settings.model || "";
+    }
     fillModelList();
-    $("#provider-url").value = state.settings.provider_url || "";
     $("#code-max-tokens").value = state.settings.code_max_tokens || 12000;
+    syncTokenPresets();
     $("#request-timeout").value = state.settings.request_timeout || 180;
     $("#reasoning-effort").value = state.settings.reasoning_effort || "";
-    $("#provider-key").value = "";
+    const keyInput = $("#provider-key");
+    keyInput.value = "";
+    keyInput.type = "password";
+    keyInput.placeholder = state.settings.key_configured ? "Leave blank to keep the saved key" : "Paste your API key";
+    const keyToggle = $("#toggle-key-visibility");
+    if (keyToggle) {
+      keyToggle.textContent = "Show";
+      keyToggle.setAttribute("aria-pressed", "false");
+      keyToggle.setAttribute("aria-label", "Show API key");
+    }
     $("#key-state").textContent = state.settings.key_configured ? "Saved on this machine" : "Not configured";
     $("#vision-supported").checked = Boolean(state.settings.vision_supported);
     $("#auto-repair").checked = state.settings.auto_repair !== false;
@@ -1879,6 +2076,8 @@
     $("#review-model").value = state.settings.review_model || "";
     $("#settings-warning").textContent = state.settings.configuration_error || "";
     $("#settings-error").hidden = true;
+    $("#settings-test-result").hidden = true;
+    $("#provider-url-hint").hidden = true;
     $("#clear-key-button").disabled = !state.settings.key_configured;
     state.clearKeyNext = false;
   }
@@ -1887,7 +2086,54 @@
     await loadSettings();
     fillSettingsForm();
     $("#settings-dialog").showModal();
-    loadProviderModels();
+    loadProviderModels(false);
+    loadHealthStatus();
+  }
+
+  async function testSettingsConnection() {
+    const button = $("#test-settings-button");
+    const box = $("#settings-test-result");
+    const url = $("#provider-url").value.trim();
+    const model = selectedModel();
+    if (!url || !model) {
+      box.textContent = "Enter both an endpoint URL and a model ID before testing.";
+      box.classList.add("is-error");
+      box.hidden = false;
+      return;
+    }
+    button.disabled = true;
+    button.textContent = "Testing…";
+    box.classList.remove("is-error");
+    box.textContent = "Sending a minimal probe to " + model + "…";
+    box.hidden = false;
+    try {
+      const body = {
+        provider_url: url,
+        model,
+        clear_api_key: state.clearKeyNext,
+        request_timeout: Math.min(60, Number.parseInt($("#request-timeout").value, 10) || 30),
+      };
+      const key = $("#provider-key").value;
+      if (key) body.api_key = key;
+      const result = await api("/api/settings/test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      if (result.ok) {
+        box.classList.remove("is-error");
+        box.textContent = "Connected to " + result.model + " in " + result.latency_ms + "ms.";
+      } else {
+        box.classList.add("is-error");
+        box.textContent = result.error || "Connection test failed.";
+      }
+    } catch (error) {
+      box.classList.add("is-error");
+      box.textContent = error.message;
+    } finally {
+      button.disabled = false;
+      button.textContent = "Test connection";
+    }
   }
 
   async function saveSettings(event) {
@@ -1937,15 +2183,29 @@
       $("#" + name + "-tab").classList.toggle("active", name === view);
       $("#" + name + "-tab").setAttribute("aria-selected", String(name === view));
     }
+    const isPreview = view === "preview";
+    $("#viewport-controls").hidden = !isPreview;
+    $("#zoom-controls").hidden = !isPreview;
+    $("#inspect-toggle").hidden = !isPreview;
+    if (!isPreview && state.setInspecting) state.setInspecting(false);
+    if (isPreview && state.refitPreview) requestAnimationFrame(() => state.refitPreview());
     if (view === "source") highlightSource();
     if (view === "board" && state.revision) {
       state.board.showSaved(boardMeta(state.revision.alternative_id), state.revision.source_html);
+      requestAnimationFrame(() => state.board.refit());
     }
   }
 
   function bindEvents() {
     $("#create-project-form").addEventListener("submit", createProject);
     $("#new-project-button").addEventListener("click", showWelcome);
+    $(".wordmark").addEventListener("click", (event) => {
+      event.preventDefault();
+      showWelcome();
+    });
+    $("#project-search").addEventListener("input", (event) => {
+      renderProjectNav(event.target.value);
+    });
     $("#explore-form").addEventListener("submit", (event) => {
       event.preventDefault();
       const steer = $("#direction-steer").value.trim();
@@ -1964,8 +2224,37 @@
     $("#open-settings").addEventListener("click", openSettings);
     $("#settings-form").addEventListener("submit", saveSettings);
     $("#provider-preset").addEventListener("change", selectPreset);
-    $("#provider-url").addEventListener("change", loadProviderModels);
+    $("#provider-url").addEventListener("change", () => loadProviderModels(false));
+    $("#provider-key").addEventListener("change", () => {
+      if ($("#provider-url").value.trim() && $("#provider-key").value.trim() && !state.providerModels.length) {
+        loadProviderModels(true);
+      }
+    });
+    $("#refresh-models").addEventListener("click", () => loadProviderModels(true));
+    $("#toggle-key-visibility").addEventListener("click", () => {
+      const input = $("#provider-key");
+      const button = $("#toggle-key-visibility");
+      const showing = input.type === "text";
+      input.type = showing ? "password" : "text";
+      button.textContent = showing ? "Show" : "Hide";
+      button.setAttribute("aria-pressed", String(!showing));
+      button.setAttribute("aria-label", showing ? "Show API key" : "Hide API key");
+    });
+    document.querySelectorAll(".token-preset").forEach((button) => {
+      button.addEventListener("click", () => {
+        $("#code-max-tokens").value = button.dataset.tokens;
+        syncTokenPresets();
+      });
+    });
+    $("#code-max-tokens").addEventListener("input", syncTokenPresets);
+    $("#test-settings-button").addEventListener("click", testSettingsConnection);
     state.combos = [setupCombo($("#provider-model")), setupCombo($("#review-model"))];
+    $("#settings-dialog").addEventListener("cancel", (event) => {
+      if (state.combos.some((combo) => combo.isOpen())) {
+        event.preventDefault();
+        state.combos.forEach((combo) => combo.close());
+      }
+    });
     $("#clear-key-button").addEventListener("click", () => {
       if (!state.settings.key_configured) return;
       state.clearKeyNext = true;
@@ -1987,11 +2276,84 @@
       syncView();
     });
     const detailsDialog = $("#details-dialog");
-    const openDetails = () => detailsDialog.showModal();
+    const openDetails = () => {
+      populateDetailsDialog();
+      detailsDialog.showModal();
+    };
     $("#open-details").addEventListener("click", openDetails);
     $("#open-files").addEventListener("click", openDetails);
-    detailsDialog.addEventListener("click", (event) => {
-      if (event.target === detailsDialog) detailsDialog.close();
+    bindBackdropClose(detailsDialog);
+    $("#study-edit-form").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (!state.projectId) return;
+      const errBox = $("#details-error");
+      errBox.hidden = true;
+      const title = $("#details-project-title").value.trim();
+      const brief = $("#details-project-brief").value.trim();
+      if (!title || !brief) {
+        errBox.textContent = "Enter both a title and a brief.";
+        errBox.hidden = false;
+        return;
+      }
+      try {
+        const updated = await api("/api/projects/" + encodeURIComponent(state.projectId), {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ title, brief }),
+        });
+        state.project = updated;
+        showProject();
+        populateDetailsDialog();
+        loadProjects().catch(() => {});
+        showToast("Study details saved.");
+      } catch (error) {
+        errBox.textContent = error.message;
+        errBox.hidden = false;
+      }
+    });
+    let deleteTimer = null;
+    $("#delete-project-button").addEventListener("click", async () => {
+      if (!state.projectId) return;
+      const button = $("#delete-project-button");
+      if (!state.deleteArmed) {
+        state.deleteArmed = true;
+        button.textContent = "Click again to delete";
+        clearTimeout(deleteTimer);
+        deleteTimer = setTimeout(() => {
+          state.deleteArmed = false;
+          button.textContent = "Delete study";
+        }, 5000);
+        return;
+      }
+      clearTimeout(deleteTimer);
+      state.deleteArmed = false;
+      button.textContent = "Delete study";
+      try {
+        await api("/api/projects/" + encodeURIComponent(state.projectId), { method: "DELETE" });
+        detailsDialog.close();
+        showWelcome();
+        showToast("Study deleted.");
+      } catch (error) {
+        showToast(error.message);
+      }
+    });
+    $("#activity-cancel").addEventListener("click", async () => {
+      const opId = state.activeOperationId;
+      if (!opId) return;
+      const projectId = state.projectId;
+      const epoch = state.viewEpoch;
+      try {
+        await api("/api/operations/" + encodeURIComponent(opId) + "/cancel", { method: "POST" });
+        detachWatchers();
+        if (projectId) sessionStorage.removeItem(operationStorageKey(projectId));
+        setBusy(false, epoch);
+        setActivity(null, epoch);
+        setBanner("Stopped the running operation.", false, false, epoch);
+        if (projectId) await reloadProjectAfterOperation(projectId, epoch);
+        showToast("Operation stopped.");
+      } catch (error) {
+        showToast(error.message);
+      }
     });
     $("#setup-open-settings").addEventListener("click", openSettings);
     $("#fullscreen-button").addEventListener("click", () => {
@@ -2002,9 +2364,28 @@
     $("#preview-tab").addEventListener("click", () => switchView("preview"));
     $("#source-tab").addEventListener("click", () => switchView("source"));
     $("#board-tab").addEventListener("click", () => switchView("board"));
+    $("#source-copy").addEventListener("click", async () => {
+      const html = (state.revision && state.revision.source_html) || $("#source-code").textContent || "";
+      if (!html) return;
+      const button = $("#source-copy");
+      try {
+        await navigator.clipboard.writeText(html);
+        button.textContent = "Copied!";
+        setTimeout(() => { button.textContent = "Copy HTML"; }, 1800);
+      } catch {
+        showToast("Could not copy HTML to clipboard.");
+      }
+    });
+    $("#source-wrap").addEventListener("click", () => {
+      const panel = $("#source-panel");
+      const button = $("#source-wrap");
+      const wrapped = panel.classList.toggle("no-wrap");
+      button.setAttribute("aria-pressed", String(!wrapped));
+    });
     $("#active-project-brief").addEventListener("click", () => {
-      $("#active-project-brief").classList.add("is-open");
-      $("#active-project-brief").title = "";
+      const el = $("#active-project-brief");
+      const opened = el.classList.toggle("is-open");
+      el.title = opened ? "Click to collapse" : "Click to read the full brief";
     });
     $("#reference-image").addEventListener("change", () => {
       const file = $("#reference-image").files[0];
@@ -2025,15 +2406,23 @@
       if (data.type === "possibility-studio-inspect-exit" && $("#inspect-toggle").getAttribute("aria-pressed") === "true") {
         $("#inspect-toggle").click();
       }
+      if (data.type === "possibility-studio-escape") {
+        if ($("#inspect-toggle").getAttribute("aria-pressed") === "true") {
+          $("#inspect-toggle").click();
+        } else if (document.body.classList.contains("focus-mode")) {
+          setFocus(false);
+        }
+      }
+      if (data.type === "possibility-studio-focus-toggle" && document.body.dataset.view === "shape") {
+        setFocus(!document.body.classList.contains("focus-mode"));
+      }
       if (event.data && event.data.type === "possibility-studio-preview-error") {
         const message = typeof event.data.message === "string" ? event.data.message : "Runtime error";
         $("#preview-error").textContent = "Observed preview runtime error: " + message;
         $("#preview-error").hidden = false;
       }
     });
-    $("#settings-dialog").addEventListener("click", (event) => {
-      if (event.target === $("#settings-dialog")) $("#settings-dialog").close();
-    });
+    bindBackdropClose($("#settings-dialog"));
   }
 
   const MAX_TARGETS = 5;
@@ -2058,6 +2447,11 @@
       return chip;
     }));
     list.hidden = state.targets.length === 0;
+    const focusBadge = $("#focus-target-badge");
+    if (focusBadge) {
+      focusBadge.textContent = state.targets.length === 1 ? "1 part picked" : state.targets.length + " parts picked";
+      focusBadge.hidden = state.targets.length === 0;
+    }
   }
 
   function clearTargets() {
@@ -2079,35 +2473,170 @@
       text: String(pick.text || "").slice(0, 120),
     });
     renderTargets();
-    $("#refine-instruction").focus();
+    if (document.body.classList.contains("focus-mode")) {
+      $("#focus-instruction").focus();
+    } else {
+      if (state.panel) state.panel.show("edit");
+      $("#refine-instruction").focus();
+    }
   }
 
   const ZOOM_STEPS = [0.25, 0.33, 0.5, 0.67, 0.75, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2];
+  const VIEWPORTS = { fill: null, desktop: [1280, 800], tablet: [768, 1024], phone: [390, 844] };
 
   function syncRefineEye() {
     const box = $("#refine-screenshot");
     const vision = Boolean(state.settings.vision_supported);
     box.disabled = !vision;
-    box.checked = vision && localStorage.getItem("studio-refine-screenshot") !== "off";
+    box.checked = vision && readPref("studio-refine-screenshot") !== "off";
     $("#refine-eye-note").textContent = vision
       ? "A screenshot of the current version, plus close-ups of parts you picked, goes with the edit."
       : "Turn on image input in Provider settings to send screenshots.";
   }
 
   function setupZoom() {
-    let index = ZOOM_STEPS.indexOf(Number(localStorage.getItem("studio-preview-zoom")));
-    if (index < 0) index = ZOOM_STEPS.indexOf(1);
-    const apply = () => {
-      const zoom = ZOOM_STEPS[index];
-      $("#preview-zoom").style.setProperty("--zoom", String(zoom));
-      $("#zoom-reset").textContent = Math.round(zoom * 100) + "%";
-      $("#zoom-out").disabled = index === 0;
-      $("#zoom-in").disabled = index === ZOOM_STEPS.length - 1;
-      localStorage.setItem("studio-preview-zoom", String(zoom));
+    const panel = $("#preview-panel");
+    const scroller = $("#preview-zoom");
+    const wrap = $("#preview-frame-wrap");
+    const frame = $("#prototype-frame");
+    const badge = $("#canvas-viewport-badge");
+    const flipButton = $("#viewport-flip");
+    const savedZoom = Number(readPref("studio-preview-zoom"));
+    let zoom = ZOOM_STEPS.includes(savedZoom) ? savedZoom : 1;
+    let autoFit = false;
+    let baseFillW = 0;
+    let baseFillH = 0;
+
+    const computeFit = (w, h) => {
+      const availW = Math.max(200, (panel.clientWidth || scroller.clientWidth || window.innerWidth) - 44);
+      const availH = Math.max(200, (panel.clientHeight || scroller.clientHeight || window.innerHeight) - 44);
+      return Math.max(0.25, Math.min(1, Math.floor(Math.min(availW / w, availH / h) * 100) / 100));
     };
-    $("#zoom-out").addEventListener("click", () => { index = Math.max(0, index - 1); apply(); });
-    $("#zoom-in").addEventListener("click", () => { index = Math.min(ZOOM_STEPS.length - 1, index + 1); apply(); });
-    $("#zoom-reset").addEventListener("click", () => { index = ZOOM_STEPS.indexOf(1); apply(); });
+
+    const apply = () => {
+      const mode = state.viewportMode;
+      const preset = VIEWPORTS[mode];
+      document.querySelectorAll("#viewport-controls [data-vp]").forEach((button) => {
+        const active = button.dataset.vp === mode;
+        button.classList.toggle("active", active);
+        button.setAttribute("aria-pressed", String(active));
+      });
+      flipButton.disabled = !preset;
+      flipButton.setAttribute("aria-pressed", String(Boolean(preset && state.viewportFlipped)));
+
+      if (!preset) {
+        scroller.classList.remove("is-device");
+        badge.hidden = true;
+        if (Math.abs(zoom - 1) < 0.001) {
+          scroller.classList.remove("is-zoomed");
+          wrap.style.width = "100%";
+          wrap.style.height = "100%";
+          frame.style.width = "100%";
+          frame.style.height = "100%";
+          frame.style.transform = "";
+          baseFillW = scroller.clientWidth || panel.clientWidth || 0;
+          baseFillH = scroller.clientHeight || panel.clientHeight || 0;
+        } else {
+          scroller.classList.add("is-zoomed");
+          const w = baseFillW || panel.clientWidth || scroller.clientWidth || 1024;
+          const h = baseFillH || panel.clientHeight || scroller.clientHeight || 640;
+          wrap.style.width = Math.round(w * zoom) + "px";
+          wrap.style.height = Math.round(h * zoom) + "px";
+          frame.style.width = w + "px";
+          frame.style.height = h + "px";
+          frame.style.transform = "scale(" + zoom + ")";
+        }
+        savePref("studio-preview-zoom", String(zoom));
+      } else {
+        const w = state.viewportFlipped ? preset[1] : preset[0];
+        const h = state.viewportFlipped ? preset[0] : preset[1];
+        if (autoFit) zoom = computeFit(w, h);
+        scroller.classList.add("is-device");
+        scroller.classList.remove("is-zoomed");
+        wrap.style.width = Math.round(w * zoom) + "px";
+        wrap.style.height = Math.round(h * zoom) + "px";
+        frame.style.width = w + "px";
+        frame.style.height = h + "px";
+        frame.style.transform = "scale(" + zoom + ")";
+        badge.textContent = w + " × " + h + (state.viewportFlipped ? " landscape" : "");
+        badge.hidden = false;
+      }
+      $("#zoom-reset").textContent = Math.round(zoom * 100) + "%";
+      $("#zoom-out").disabled = zoom <= ZOOM_STEPS[0] + 0.001;
+      $("#zoom-in").disabled = zoom >= ZOOM_STEPS[ZOOM_STEPS.length - 1] - 0.001;
+    };
+
+    const stepOut = () => {
+      autoFit = false;
+      const lower = [...ZOOM_STEPS].reverse().find((step) => step < zoom - 0.005);
+      zoom = lower ?? ZOOM_STEPS[0];
+      apply();
+    };
+    const stepIn = () => {
+      autoFit = false;
+      const higher = ZOOM_STEPS.find((step) => step > zoom + 0.005);
+      zoom = higher ?? ZOOM_STEPS[ZOOM_STEPS.length - 1];
+      apply();
+    };
+    const resetZoom = () => {
+      if (state.viewportMode === "fill") {
+        autoFit = false;
+        zoom = 1;
+      } else if (autoFit) {
+        autoFit = false;
+        zoom = 1;
+      } else {
+        autoFit = true;
+      }
+      apply();
+    };
+
+    document.querySelectorAll("#viewport-controls [data-vp]").forEach((button) => {
+      button.addEventListener("click", () => {
+        const nextMode = button.dataset.vp;
+        state.viewportMode = nextMode;
+        state.viewportFlipped = false;
+        if (nextMode === "fill") {
+          autoFit = false;
+          zoom = 1;
+        } else {
+          autoFit = true;
+        }
+        apply();
+      });
+    });
+    flipButton.addEventListener("click", () => {
+      if (!VIEWPORTS[state.viewportMode]) return;
+      state.viewportFlipped = !state.viewportFlipped;
+      autoFit = true;
+      apply();
+    });
+    $("#zoom-out").addEventListener("click", stepOut);
+    $("#zoom-in").addEventListener("click", stepIn);
+    $("#zoom-reset").addEventListener("click", resetZoom);
+    document.addEventListener("keydown", (event) => {
+      if (!(event.metaKey || event.ctrlKey) || event.altKey) return;
+      if (document.body.dataset.view !== "shape" || panel.hidden || document.querySelector("dialog[open]")) return;
+      if (event.target && event.target.closest && event.target.closest("input, textarea, select, [contenteditable]")) return;
+      if (event.key === "=" || event.key === "+") {
+        event.preventDefault();
+        stepIn();
+      } else if (event.key === "-") {
+        event.preventDefault();
+        stepOut();
+      } else if (event.key === "0") {
+        event.preventDefault();
+        resetZoom();
+      }
+    });
+    if (window.ResizeObserver) {
+      new ResizeObserver(() => {
+        if (!panel.hidden && (autoFit || (state.viewportMode === "fill" && Math.abs(zoom - 1) < 0.001))) {
+          apply();
+        }
+      }).observe(panel);
+    }
+    state.refitPreview = apply;
     apply();
   }
 
@@ -2135,17 +2664,27 @@ const VERDICTS = { ship: "Ready to ship", improve: "Worth improving", broken: "B
     drawReviewChip(review);
     if (review && ["pending", "running"].includes(review.status)) {
       state.reviewTimer = setTimeout(() => loadReview(revisionId), 3000);
-    } else if (review && review.status === "ready" && $("#review-dialog").open) {
-      drawReview(review);
+    } else if (review && review.status === "ready") {
+      if ($("#review-dialog").open) drawReview(review);
+      if (review.auto_improve_operation_id && !state.autoImproveWatched.has(review.auto_improve_operation_id)) {
+        state.autoImproveWatched.add(review.auto_improve_operation_id);
+        watchOperation({
+          id: review.auto_improve_operation_id,
+          kind: "refine",
+          slot: null,
+          projectId: state.projectId,
+          epoch: state.viewEpoch,
+        });
+      }
     }
   }
 
   function drawReviewChip(review) {
     const chip = $("#review-chip");
-    const vision = Boolean(state.settings.vision_supported);
+    const canReview = Boolean(state.settings.vision_supported || state.settings.review_model);
     chip.className = "review-chip";
     if (!review) {
-      chip.hidden = !vision;
+      chip.hidden = !canReview;
       chip.textContent = "Review this version";
       return;
     }
@@ -2198,7 +2737,7 @@ const VERDICTS = { ship: "Ready to ship", improve: "Worth improving", broken: "B
     requestAnimationFrame(() => requestAnimationFrame(() => {
       ring.style.strokeDashoffset = String(circumference * (1 - score / 10));
     }));
-    $("#review-model").textContent = review.model ? "· " + review.model : "";
+    $("#review-dialog-model").textContent = review.model ? "· " + review.model : "";
     $("#review-title").textContent = VERDICTS[review.verdict] || "Review";
     $("#review-verdict").textContent = (review.criteria || []).filter((item) => item.status === "pass").length
       + " of " + (review.criteria || []).length + " criteria pass";
@@ -2278,6 +2817,17 @@ const VERDICTS = { ship: "Ready to ship", improve: "Worth improving", broken: "B
     $("#review-observed").replaceChildren(...observed.map((line) => element("li", "", line)));
     $("#review-error").hidden = true;
     drawCriteriaChips(review.criteria || []);
+    updateImproveButton();
+  }
+
+  function updateImproveButton() {
+    const button = $("#review-improve");
+    if (!button) return;
+    const count = document.querySelectorAll("#criteria-grid input[data-criterion]:checked, #improve-grid input[data-improvement]:checked").length;
+    button.disabled = count === 0;
+    button.textContent = count === 0
+      ? "Select items to improve"
+      : "Improve with " + count + " selected ↗";
   }
 
   function observedLines(metrics) {
@@ -2332,7 +2882,9 @@ const VERDICTS = { ship: "Ready to ship", improve: "Worth improving", broken: "B
   function setupReview() {
     const dialog = $("#review-dialog");
     $("#review-chip").addEventListener("click", openReview);
-    dialog.addEventListener("click", (event) => { if (event.target === dialog) dialog.close(); });
+    bindBackdropClose(dialog);
+    $("#criteria-grid").addEventListener("change", updateImproveButton);
+    $("#improve-grid").addEventListener("change", updateImproveButton);
     $("#review-rerun").addEventListener("click", () => { dialog.close(); startReview(); });
     $("#criteria-edit").addEventListener("click", () => { $("#criteria-editor").hidden = !$("#criteria-editor").hidden; });
     $("#criteria-add").addEventListener("submit", (event) => {
@@ -2383,7 +2935,7 @@ const VERDICTS = { ship: "Ready to ship", improve: "Worth improving", broken: "B
     let target = null;
     let mode = "brief";
     let text = "";
-    let level = localStorage.getItem("studio-enhance-level") || "bold";
+    let level = readPref("studio-enhance-level") || "bold";
     let controller = null;
     let result = "";
 
@@ -2392,7 +2944,7 @@ const VERDICTS = { ship: "Ready to ship", improve: "Worth improving", broken: "B
     markLevel();
     levelButtons.forEach((button) => button.addEventListener("click", () => {
       level = button.dataset.level;
-      localStorage.setItem("studio-enhance-level", level);
+      savePref("studio-enhance-level", level);
       markLevel();
       run();
     }));
@@ -2495,7 +3047,7 @@ const VERDICTS = { ship: "Ready to ship", improve: "Worth improving", broken: "B
       }
     });
     dialog.addEventListener("close", () => { if (controller) controller.abort(); });
-    dialog.addEventListener("click", (event) => { if (event.target === dialog) dialog.close(); });
+    bindBackdropClose(dialog);
   }
 
   function setupSkillExport() {
@@ -2520,9 +3072,7 @@ const VERDICTS = { ship: "Ready to ship", improve: "Worth improving", broken: "B
       });
     });
     $("#skill-save").addEventListener("click", saveSkillEdit);
-    dialog.addEventListener("click", (event) => {
-      if (event.target === dialog) dialog.close();
-    });
+    bindBackdropClose(dialog);
   }
 
   function handoffUrl() {
@@ -2541,9 +3091,7 @@ const VERDICTS = { ship: "Ready to ship", improve: "Worth improving", broken: "B
     for (const id of ["handoff-history", "handoff-versions", "handoff-reference", "handoff-skill"]) {
       $("#" + id).addEventListener("change", () => { $("#handoff-download").href = handoffUrl(); });
     }
-    dialog.addEventListener("click", (event) => {
-      if (event.target === dialog) dialog.close();
-    });
+    bindBackdropClose(dialog);
   }
 
   async function openProjectExport() {
@@ -2651,9 +3199,11 @@ const VERDICTS = { ship: "Ready to ship", improve: "Worth improving", broken: "B
       tellFrame();
       toggle.setAttribute("aria-pressed", String(on));
     }
+    state.setInspecting = setInspecting;
 
     toggle.addEventListener("click", () => setInspecting(!inspecting));
     document.addEventListener("keydown", (event) => {
+      if (document.querySelector("dialog[open]")) return;
       if (event.altKey && event.code === "KeyI") setInspecting(!inspecting);
       if (event.key === "Escape" && inspecting) setInspecting(false);
     });
@@ -2705,6 +3255,7 @@ const VERDICTS = { ship: "Ready to ship", improve: "Worth improving", broken: "B
       }
     });
     document.addEventListener("keydown", (event) => {
+      if (document.querySelector("dialog[open]")) return;
       if (event.key === "Escape") menus.forEach((menu) => { menu.open = false; });
     });
   }
@@ -2724,11 +3275,18 @@ const VERDICTS = { ship: "Ready to ship", improve: "Worth improving", broken: "B
   function setFocus(on) {
     const body = document.body;
     if (on && body.dataset.view !== "shape") return;
+    if (on) {
+      $("#focus-instruction").value = $("#refine-instruction").value;
+    } else if (body.classList.contains("focus-mode")) {
+      const val = $("#focus-instruction").value;
+      if (val !== $("#refine-instruction").value) setField($("#refine-instruction"), val);
+    }
     body.classList.toggle("focus-mode", on);
     $("#focus-bar").hidden = !on;
     $("#focus-button").setAttribute("aria-pressed", String(on));
     $("#focus-button").textContent = on ? "Exit focus" : "Focus";
     if (on && !narrowQuery.matches) $("#focus-instruction").focus();
+    if (state.refitPreview) requestAnimationFrame(() => state.refitPreview());
   }
 
   function setupColors() {
@@ -2826,7 +3384,7 @@ const VERDICTS = { ship: "Ready to ship", improve: "Worth improving", broken: "B
         $("#panel-" + tab.dataset.tab).hidden = !on;
       }
     };
-    const snapHeights = () => [96, innerHeight * 0.5, innerHeight * 0.88];
+    const snapHeights = () => [122, innerHeight * 0.5, innerHeight * 0.88];
     const measureDock = () => {
       let dock = 0;
       if (body.classList.contains("focus-mode")) dock = $("#focus-bar").offsetHeight + 16;
@@ -2842,17 +3400,37 @@ const VERDICTS = { ship: "Ready to ship", improve: "Worth improving", broken: "B
       show(name) {
         if (body.classList.contains("panel-folded")) setFolded(false);
         setTab(name);
-        if (narrowQuery.matches && readPref("studio-sheet-snap") !== "full") setSnap("half");
+        if (narrowQuery.matches && body.dataset.snap === "peek") setSnap("half");
       },
     };
 
     for (const tab of document.querySelectorAll(".panel-tab")) {
       tab.addEventListener("click", () => {
         if (body.classList.contains("panel-folded")) setFolded(false);
+        if (narrowQuery.matches && body.dataset.snap === "peek") setSnap("half");
         setTab(tab.dataset.tab);
       });
     }
     fold.addEventListener("click", () => setFolded(!body.classList.contains("panel-folded")));
+    handle.addEventListener("dblclick", () => {
+      if (!narrowQuery.matches) setWidth(380, true);
+    });
+    handle.addEventListener("keydown", (event) => {
+      if (narrowQuery.matches) {
+        if (event.key === "ArrowUp" || event.key === "ArrowDown" || event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          const current = SNAPS.indexOf(body.dataset.snap);
+          const delta = event.key === "ArrowDown" ? -1 : 1;
+          setSnap(SNAPS[(current + delta + SNAPS.length) % SNAPS.length]);
+        }
+        return;
+      }
+      if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+        event.preventDefault();
+        const delta = event.key === "ArrowLeft" ? 20 : -20;
+        setWidth((panel.offsetWidth || 380) + delta, true);
+      }
+    });
 
     let drag = null;
     handle.addEventListener("pointerdown", (event) => {
@@ -2898,9 +3476,18 @@ const VERDICTS = { ship: "Ready to ship", improve: "Worth improving", broken: "B
     $("#focus-button").addEventListener("click", () => setFocus(!body.classList.contains("focus-mode")));
     $("#focus-exit").addEventListener("click", () => setFocus(false));
     $("#refine-instruction").addEventListener("input", () => { focusInput.value = $("#refine-instruction").value; });
+    focusInput.addEventListener("input", () => {
+      if ($("#refine-instruction").value !== focusInput.value) setField($("#refine-instruction"), focusInput.value);
+    });
     $("#focus-bar").addEventListener("submit", (event) => {
       event.preventDefault();
-      setField($("#refine-instruction"), focusInput.value);
+      const text = focusInput.value.trim();
+      if (!text) {
+        showToast("Describe what you would like to change.");
+        focusInput.focus();
+        return;
+      }
+      setField($("#refine-instruction"), text);
       $("#refine-form").requestSubmit();
     });
     document.addEventListener("keydown", (event) => {
@@ -2915,7 +3502,9 @@ const VERDICTS = { ship: "Ready to ship", improve: "Worth improving", broken: "B
     });
 
     addEventListener("resize", () => {
-      setWidth(panel.offsetWidth || 380, false);
+      if (!narrowQuery.matches && body.dataset.view === "shape" && !body.classList.contains("panel-folded") && panel.offsetWidth > 0) {
+        setWidth(panel.offsetWidth, false);
+      }
       measureDock();
     });
     if (window.ResizeObserver) {
@@ -2998,7 +3587,7 @@ const VERDICTS = { ship: "Ready to ship", improve: "Worth improving", broken: "B
     setupInspector();
     setupZoom();
     $("#refine-screenshot").addEventListener("change", () => {
-      localStorage.setItem("studio-refine-screenshot", $("#refine-screenshot").checked ? "on" : "off");
+      savePref("studio-refine-screenshot", $("#refine-screenshot").checked ? "on" : "off");
     });
     setupSkillExport();
     setupProjectExport();
@@ -3014,7 +3603,7 @@ const VERDICTS = { ship: "Ready to ship", improve: "Worth improving", broken: "B
     await loadSettings();
     try {
       await loadProjects();
-      const projectId = localStorage.getItem("studio-project-id");
+      const projectId = readPref("studio-project-id");
       if (projectId) await openProject(projectId);
     } catch (error) {
       showToast(error.message);

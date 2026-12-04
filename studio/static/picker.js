@@ -111,14 +111,20 @@
     };
   }
 
+  function readStore(key, fallback = "") {
+    try { return localStorage.getItem(key) ?? fallback; } catch { return fallback; }
+  }
+  function writeStore(key, value) {
+    try { localStorage.setItem(key, value); } catch { /* ignore storage errors */ }
+  }
   function readList(key) {
-    try { const value = JSON.parse(localStorage.getItem(key) || "[]"); return Array.isArray(value) ? value : []; }
+    try { const value = JSON.parse(readStore(key, "[]") || "[]"); return Array.isArray(value) ? value : []; }
     catch { return []; }
   }
 
   function remember(value) {
     const list = [value, ...readList(RECENT_KEY).filter((item) => item !== value)].slice(0, 12);
-    localStorage.setItem(RECENT_KEY, JSON.stringify(list));
+    writeStore(RECENT_KEY, JSON.stringify(list));
   }
 
   function el(tag, className, text) {
@@ -163,10 +169,12 @@
 
   function close(commit) {
     if (!current) return;
-    const { root, options, state, original, onKey, onDown } = current;
+    const { root, options, state, original, onKey, onDown, onReflow } = current;
     current = null;
     document.removeEventListener("keydown", onKey, true);
     document.removeEventListener("pointerdown", onDown, true);
+    window.removeEventListener("resize", onReflow);
+    window.removeEventListener("scroll", onReflow, true);
     root.remove();
     const value = hexOf(state);
     if (commit && value !== original) {
@@ -175,6 +183,8 @@
     } else if (!commit) {
       options.onInput?.(original);
       options.onCancel?.();
+    } else {
+      options.onNoChange?.();
     }
     options.anchor?.focus?.({ preventScroll: true });
   }
@@ -184,10 +194,11 @@
     const start = parse(options.value) || { r: 128, g: 128, b: 128, a: 1 };
     const original = toHex(start);
     const state = { ...rgbToHsv(start), a: start.a };
-    let format = localStorage.getItem("studio-picker-format") || "HEX";
+    let format = readStore("studio-picker-format", "HEX") || "HEX";
 
     const root = el("div", "picker");
     root.setAttribute("role", "dialog");
+    root.setAttribute("aria-modal", "true");
     root.setAttribute("aria-label", "Color picker" + (options.label ? " for " + options.label : ""));
 
     const head = el("div", "picker-head");
@@ -231,7 +242,7 @@
       const tab = el("button", "picker-format", name);
       tab.type = "button";
       tab.dataset.format = name;
-      tab.addEventListener("click", () => { format = name; localStorage.setItem("studio-picker-format", name); paint(true); });
+      tab.addEventListener("click", () => { format = name; writeStore("studio-picker-format", name); paint(true); });
       tabs.append(tab);
     }
     const tools = el("div", "picker-tools");
@@ -282,10 +293,13 @@
     done.type = "button";
     foot.append(cancel, done);
 
-    root.append(head, area, hue, alpha, fieldRow, contrastRow,
-      section("Harmonies", harmonies), section("Lighter and darker", shades));
+    root.append(head, area, hue, alpha, fieldRow);
+    if (others.length) root.append(contrastRow);
+    root.append(section("Harmonies", harmonies), section("Lighter and darker", shades));
     if (others.length) root.append(section("This page", pageRow));
-    root.append(section("Recent", recentRow), foot);
+    const recentList = readList(RECENT_KEY);
+    if (recentList.length) root.append(section("Recent", recentRow));
+    root.append(foot);
     document.body.append(root);
 
     function rgba() { return { ...hsvToRgb(state), a: state.a }; }
@@ -361,7 +375,7 @@
     });
     input.addEventListener("keydown", (event) => { if (event.key === "Enter") { event.preventDefault(); close(true); } });
     before.addEventListener("click", () => setColor(parse(original)));
-    closeButton.addEventListener("click", () => close(true));
+    closeButton.addEventListener("click", () => close(false));
     cancel.addEventListener("click", () => close(false));
     done.addEventListener("click", () => close(true));
 
@@ -370,19 +384,32 @@
       root.classList.remove("is-sheet");
       const gap = 12, box = root.getBoundingClientRect();
       const anchor = options.anchor?.getBoundingClientRect() || { left: innerWidth / 2, right: innerWidth / 2, bottom: innerHeight / 3, top: innerHeight / 3 };
-      let left = anchor.left, top = anchor.bottom + 8;
+      let left = anchor.left - box.width - 10;
+      if (left < gap) left = anchor.right + 10;
       if (left + box.width > innerWidth - gap) left = innerWidth - gap - box.width;
-      if (top + box.height > innerHeight - gap) top = Math.max(gap, anchor.top - 8 - box.height);
-      if (top + box.height > innerHeight - gap) top = Math.max(gap, innerHeight - gap - box.height);
+      let top = anchor.top;
+      if (top + box.height > innerHeight - gap) top = innerHeight - gap - box.height;
       root.style.left = Math.max(gap, left) + "px";
-      root.style.top = top + "px";
+      root.style.top = Math.max(gap, top) + "px";
     }
 
-    const onKey = (event) => { if (event.key === "Escape") { event.stopPropagation(); close(false); } };
+    const onKey = (event) => {
+      if (event.key === "Escape") { event.stopPropagation(); close(false); return; }
+      if (event.key === "Tab") {
+        const focusable = [...root.querySelectorAll('button:not(:disabled), input:not(:disabled), select:not(:disabled), [tabindex]:not([tabindex="-1"])')];
+        if (!focusable.length) return;
+        const first = focusable[0], last = focusable[focusable.length - 1];
+        if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+        else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+      }
+    };
     const onDown = (event) => { if (!root.contains(event.target) && event.target !== options.anchor) close(true); };
+    const onReflow = () => place();
     document.addEventListener("keydown", onKey, true);
     document.addEventListener("pointerdown", onDown, true);
-    current = { root, options, state, original, onKey, onDown };
+    window.addEventListener("resize", onReflow);
+    window.addEventListener("scroll", onReflow, true);
+    current = { root, options, state, original, onKey, onDown, onReflow };
     paint();
     place();
     area.focus({ preventScroll: true });
@@ -465,6 +492,7 @@
           },
           onCommit: () => paint(),
           onCancel: () => { history.pop(); paint(); send(); },
+          onNoChange: () => { history.pop(); paint(); },
         });
       });
       return button;
@@ -511,9 +539,16 @@
     action("Lighter", () => everything((c) => ({ ...c, l: c.l + 0.05 })));
     action("Darker", () => everything((c) => ({ ...c, l: c.l - 0.05 })));
     action("Flip light/dark", () => everything((c) => ({ ...c, l: 1 - c.l })), "Swap light and dark, keep the hues");
-    action("Copy CSS", () => {
-      const css = ":root {\n" + entries.filter((e) => e.kind === "var").map((e) => "  " + e.key + ": " + values.get(e.key) + ";").join("\n") + "\n}";
-      navigator.clipboard?.writeText(css);
+    const copyCssBtn = action("Copy CSS", () => {
+      const varsOut = entries.filter((e) => e.kind === "var").map((e) => "  " + e.key + ": " + values.get(e.key) + ";");
+      const litsOut = !varsOut.length
+        ? entries.map((e, i) => "  --color-" + (i + 1) + ": " + values.get(e.key) + "; /* " + e.key + " */")
+        : [];
+      const css = ":root {\n" + [...varsOut, ...litsOut].join("\n") + "\n}";
+      navigator.clipboard?.writeText(css).then(() => {
+        copyCssBtn.textContent = "Copied!";
+        setTimeout(() => { copyCssBtn.textContent = "Copy CSS"; }, 1400);
+      });
     }, "Copy the theme colors as CSS");
 
     function paintThemes() {
@@ -540,7 +575,7 @@
         remove.type = "button";
         remove.setAttribute("aria-label", "Delete theme " + theme.name);
         remove.addEventListener("click", () => {
-          localStorage.setItem(THEMES_KEY, JSON.stringify(readList(THEMES_KEY).filter((item) => item.name !== theme.name)));
+          writeStore(THEMES_KEY, JSON.stringify(readList(THEMES_KEY).filter((item) => item.name !== theme.name)));
           paintThemes();
         });
         const wrap = el("span", "theme-chip-wrap");
@@ -550,11 +585,29 @@
       const add = el("button", "theme-tool", "Save these colors as a theme");
       add.type = "button";
       add.addEventListener("click", () => {
-        const name = (prompt("Theme name") || "").trim().slice(0, 40);
-        if (!name) return;
-        const theme = { name, byOrder: true, values: Object.fromEntries(entries.map((entry) => [entry.key, values.get(entry.key)])) };
-        localStorage.setItem(THEMES_KEY, JSON.stringify([theme, ...readList(THEMES_KEY).filter((item) => item.name !== name)].slice(0, 24)));
-        paintThemes();
+        if (themesRow.querySelector(".theme-save-inline")) return;
+        const form = el("form", "theme-save-inline");
+        const nameInput = el("input", "theme-save-input");
+        nameInput.type = "text";
+        nameInput.maxLength = 40;
+        nameInput.placeholder = "Theme name…";
+        nameInput.setAttribute("aria-label", "Theme name");
+        const ok = el("button", "theme-tool", "Save");
+        ok.type = "submit";
+        const cancelBtn = el("button", "theme-tool", "Cancel");
+        cancelBtn.type = "button";
+        cancelBtn.addEventListener("click", () => form.remove());
+        form.addEventListener("submit", (event) => {
+          event.preventDefault();
+          const name = nameInput.value.trim().slice(0, 40);
+          if (!name) return;
+          const theme = { name, byOrder: true, values: Object.fromEntries(entries.map((entry) => [entry.key, values.get(entry.key)])) };
+          writeStore(THEMES_KEY, JSON.stringify([theme, ...readList(THEMES_KEY).filter((item) => item.name !== name)].slice(0, 24)));
+          paintThemes();
+        });
+        form.append(nameInput, ok, cancelBtn);
+        themesRow.append(form);
+        nameInput.focus();
       });
       themesRow.append(add);
     }

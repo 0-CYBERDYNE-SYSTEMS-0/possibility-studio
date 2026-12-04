@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#f2eee5">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%231b2130'/%3E%3Crect x='6' y='10' width='4.5' height='11' rx='2.25' fill='%23e2805f'/%3E%3Crect x='13.75' y='6' width='4.5' height='20' rx='2.25' fill='%23e2805f'/%3E%3Crect x='21.5' y='12' width='4.5' height='13' rx='2.25' fill='%23e2805f'/%3E%3C/svg%3E">
   <title>Possibility Studio</title>
   <script src="/static/theme.js"></script>
   <link rel="stylesheet" href="/static/studio.css">
@@ -26,6 +27,8 @@
             <button class="new-project-button" id="new-project-button" type="button">
               <span aria-hidden="true">＋</span> New exploration
             </button>
+            <label class="sr-only" for="project-search">Filter studies</label>
+            <input class="project-search" id="project-search" type="search" placeholder="Filter studies…" autocomplete="off">
             <p class="rail-heading">Recent studies</p>
             <nav class="project-list" id="project-list" aria-label="Recent studies">
               <p class="rail-empty">Your studies will gather here.</p>
@@ -147,12 +150,19 @@
                 <button class="source-tab" id="source-tab" role="tab" aria-selected="false" aria-controls="source-panel" type="button">Source</button>
                 <button class="source-tab" id="board-tab" role="tab" aria-selected="false" aria-controls="board-panel" type="button">Board</button>
               </div>
-              <div class="zoom-controls" role="group" aria-label="Preview zoom">
-                <button class="source-tab" id="zoom-out" type="button" aria-label="Zoom out of the preview">−</button>
-                <button class="source-tab" id="zoom-reset" type="button" aria-label="Reset preview zoom">100%</button>
-                <button class="source-tab" id="zoom-in" type="button" aria-label="Zoom in to the preview">+</button>
+              <div class="viewport-controls" id="viewport-controls" role="group" aria-label="Preview viewport size">
+                <button class="source-tab active" type="button" data-vp="fill" title="Fill stage">Fill</button>
+                <button class="source-tab" type="button" data-vp="desktop" title="Desktop 1280×800">1280</button>
+                <button class="source-tab" type="button" data-vp="tablet" title="Tablet 768×1024">768</button>
+                <button class="source-tab" type="button" data-vp="phone" title="Phone 390×844">390</button>
+                <button class="source-tab" id="viewport-flip" type="button" aria-label="Flip preview orientation" title="Flip portrait / landscape" disabled>⇄</button>
               </div>
-              <button class="source-tab" id="inspect-toggle" type="button" aria-pressed="false">Point at a part</button>
+              <div class="zoom-controls" id="zoom-controls" role="group" aria-label="Preview zoom">
+                <button class="source-tab" id="zoom-out" type="button" aria-label="Zoom out of the preview" title="Zoom out (⌘−)">−</button>
+                <button class="source-tab" id="zoom-reset" type="button" aria-label="Reset preview zoom" title="Reset zoom (⌘0)">100%</button>
+                <button class="source-tab" id="zoom-in" type="button" aria-label="Zoom in to the preview" title="Zoom in (⌘+)">+</button>
+              </div>
+              <button class="source-tab" id="inspect-toggle" type="button" aria-pressed="false" title="Point at a part (Alt+I)">Point at a part</button>
               <button class="source-tab focus-button" id="focus-button" type="button" aria-pressed="false" title="Focus on the preview (F)">Focus</button>
               <button class="source-tab fullscreen-button" id="fullscreen-button" type="button">Fullscreen</button>
               <button class="source-tab" id="open-details" type="button">Details</button>
@@ -167,9 +177,12 @@
             </div>
           </div>
           <div class="canvas-meta" id="canvas-meta" hidden>
+            <span class="canvas-project-title" id="canvas-project-title"></span>
+            <span class="canvas-dot" aria-hidden="true">·</span>
             <span id="revision-label"></span>
             <span class="canvas-dot" aria-hidden="true">·</span>
             <span id="revision-model"></span>
+            <span class="canvas-viewport-badge" id="canvas-viewport-badge" hidden></span>
             <span class="canvas-spacer"></span>
             <button type="button" class="review-chip" id="review-chip" hidden></button>
             <span class="canvas-status"><i></i> Saved version</span>
@@ -184,11 +197,19 @@
                 </div>
                 <div class="preview-panel" id="preview-panel" role="tabpanel" aria-labelledby="preview-tab" hidden>
                   <div class="preview-zoom" id="preview-zoom">
-                    <iframe id="prototype-frame" title="Runnable prototype preview" sandbox="allow-scripts"></iframe>
+                    <div class="preview-frame-wrap" id="preview-frame-wrap">
+                      <iframe id="prototype-frame" title="Runnable prototype preview" sandbox="allow-scripts"></iframe>
+                    </div>
                   </div>
                 </div>
                 <div class="board-panel" id="board-panel" role="tabpanel" aria-label="Build board" hidden></div>
                 <div class="source-panel" id="source-panel" role="tabpanel" aria-labelledby="source-tab" hidden>
+                  <div class="source-toolbar">
+                    <span class="source-size" id="source-size"></span>
+                    <span class="canvas-spacer"></span>
+                    <button type="button" class="source-tool-btn" id="source-wrap" aria-pressed="true">Wrap</button>
+                    <button type="button" class="source-tool-btn" id="source-copy">Copy HTML</button>
+                  </div>
                   <pre><code id="source-code"></code></pre>
                 </div>
               </div>
@@ -196,7 +217,7 @@
               <div class="preview-error" id="preview-error" role="status" hidden></div>
             </div>
             <aside class="tool-panel" id="tool-panel" aria-label="Tools">
-              <div class="panel-handle" id="panel-handle" role="separator" aria-label="Resize the tool panel" aria-orientation="vertical"></div>
+              <div class="panel-handle" id="panel-handle" role="separator" tabindex="0" aria-label="Resize the tool panel" aria-orientation="vertical"></div>
               <div class="panel-head">
                 <div class="panel-tabs" role="tablist" aria-label="Tools">
                   <button type="button" class="panel-tab active" id="panel-tab-edit" role="tab" aria-selected="true" aria-controls="panel-edit" data-tab="edit" title="Edit"><b aria-hidden="true">E</b><span>Edit</span></button>
@@ -217,7 +238,7 @@
                     <ul class="target-list" id="target-list" aria-label="Parts you picked" hidden></ul>
                     <form class="refine-form" id="refine-form">
                       <label class="sr-only" for="refine-instruction">Describe a change to this saved prototype</label>
-                      <textarea id="refine-instruction" class="grow" required maxlength="2000" rows="2" placeholder="Change anything. For example: make the hero bigger, but keep the quiet layout."></textarea>
+                      <textarea id="refine-instruction" class="grow" required maxlength="2000" rows="2" placeholder="Describe any change — visual, structural, or interactive."></textarea>
                       <button class="button-primary" type="submit">Apply changes <span aria-hidden="true">↗</span></button>
                     </form>
                     <button class="button-text enhance-trigger" type="button" id="enhance-edit">✦ Enhance this edit</button>
@@ -251,10 +272,11 @@
             </aside>
           </div>
           <form class="focus-bar" id="focus-bar" hidden>
+            <span class="focus-target-badge" id="focus-target-badge" hidden></span>
             <label class="sr-only" for="focus-instruction">Describe a change to this saved prototype</label>
             <input id="focus-instruction" maxlength="2000" required autocomplete="off" placeholder="Change anything">
             <button class="button-primary" type="submit">Apply <span aria-hidden="true">↗</span></button>
-            <button class="button-secondary" id="focus-exit" type="button">Exit</button>
+            <button class="button-secondary" id="focus-exit" type="button" title="Exit focus mode (Esc)">Exit</button>
           </form>
         </section>
 
@@ -271,50 +293,83 @@
       <p class="settings-description">Configure an OpenAI-compatible chat completions endpoint. The key stays on this machine and is never sent back to the browser.</p>
       <form id="settings-form">
         <h3 class="settings-group">Connection</h3>
-        <label class="field-label" for="provider-preset">Provider</label>
-        <select id="provider-preset"></select>
-        <label class="field-label" for="provider-url">Chat completions URL</label>
-        <input id="provider-url" type="url" required placeholder="https://…/v1/chat/completions" autocomplete="url">
-        <label class="field-label" for="provider-model">Model</label>
+        <div class="settings-grid-2">
+          <div>
+            <label class="field-label" for="provider-preset">Provider</label>
+            <select id="provider-preset"></select>
+          </div>
+          <div>
+            <label class="field-label" for="provider-key">API key <span id="key-state">Not configured</span></label>
+            <div class="secret-field">
+              <input id="provider-key" type="password" maxlength="4096" autocomplete="new-password" placeholder="Paste your API key">
+              <button type="button" class="secret-toggle" id="toggle-key-visibility" aria-label="Show API key" aria-pressed="false">Show</button>
+            </div>
+          </div>
+        </div>
+        <label class="field-label" for="provider-url">Endpoint URL <span>Base URL or /chat/completions</span></label>
+        <input id="provider-url" type="url" required placeholder="https://api.openai.com/v1 or full /chat/completions URL" autocomplete="url">
+        <p class="field-hint" id="provider-url-hint" hidden></p>
+        <div class="model-label-row">
+          <label class="field-label" for="provider-model">Model</label>
+          <button type="button" class="button-text model-refresh" id="refresh-models">Refresh list</button>
+        </div>
         <div class="combo">
           <input id="provider-model" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="provider-model-options" maxlength="200" autocomplete="off" spellcheck="false" placeholder="Search models or type a model ID">
           <button type="button" class="combo-toggle" tabindex="-1" aria-label="Show models"><span aria-hidden="true">▾</span></button>
           <ul class="combo-list" id="provider-model-options" role="listbox" aria-label="Models" hidden></ul>
         </div>
         <p class="field-hint" id="provider-model-hint" aria-live="polite"></p>
-        <label class="field-label" for="provider-key">API key <span id="key-state">Not configured</span></label>
-        <input id="provider-key" type="password" maxlength="4096" autocomplete="new-password" placeholder="Leave blank to keep the saved key">
-        <h3 class="settings-group">Limits</h3>
-        <label class="field-label" for="code-max-tokens">Maximum code output tokens <span>2,000–128,000</span></label>
-        <input id="code-max-tokens" type="number" min="2000" max="128000" step="100" required>
-        <label class="field-label" for="request-timeout">Request timeout, seconds <span>30–3600</span></label>
-        <input id="request-timeout" type="number" min="30" max="3600" step="10" required>
-        <label class="field-label" for="reasoning-effort">Reasoning effort <span>Optional</span></label>
-        <select id="reasoning-effort">
-          <option value="">Use provider default</option>
-          <option value="low">Low</option>
-          <option value="medium">Medium</option>
-          <option value="high">High</option>
-          <option value="max">Max</option>
-        </select>
-        <h3 class="settings-group">Behavior</h3>
-        <label class="checkbox-line"><input id="vision-supported" type="checkbox"><span><b>This model accepts image input</b><small>Selected explicitly by you; the studio does not infer model capabilities.</small></span></label>
+        <label class="checkbox-line"><input id="vision-supported" type="checkbox"><span><b>This model accepts image input</b><small>Selected explicitly by you; enables reference images, edit screenshots, and visual reviews.</small></span></label>
+
+        <h3 class="settings-group">Limits &amp; reasoning</h3>
+        <div class="settings-grid-3">
+          <div>
+            <label class="field-label" for="code-max-tokens">Output tokens <span>2k–128k</span></label>
+            <input id="code-max-tokens" type="number" min="2000" max="128000" step="100" required>
+            <div class="token-presets" role="group" aria-label="Quick token budgets">
+              <button type="button" class="token-preset" data-tokens="16000">16k</button>
+              <button type="button" class="token-preset" data-tokens="32000">32k</button>
+              <button type="button" class="token-preset" data-tokens="64000">64k</button>
+              <button type="button" class="token-preset" data-tokens="128000">128k</button>
+            </div>
+          </div>
+          <div>
+            <label class="field-label" for="request-timeout">Timeout (sec) <span>30–3600</span></label>
+            <input id="request-timeout" type="number" min="30" max="3600" step="10" required>
+          </div>
+          <div>
+            <label class="field-label" for="reasoning-effort">Reasoning <span>Optional</span></label>
+            <select id="reasoning-effort">
+              <option value="">Provider default</option>
+              <option value="low">Low</option>
+              <option value="medium">Medium</option>
+              <option value="high">High</option>
+              <option value="max">Max</option>
+            </select>
+          </div>
+        </div>
+
+        <h3 class="settings-group">Checks &amp; review</h3>
+        <p class="field-hint settings-health" id="settings-browser-status" hidden></p>
         <label class="checkbox-line"><input id="auto-repair" type="checkbox"><span><b>Try one repair after browser checks</b><small>Uses observed browser issues for at most one targeted repair.</small></span></label>
-        <h3 class="settings-group">Review</h3>
         <label class="checkbox-line"><input id="review-enabled" type="checkbox"><span><b>Review every new version</b><small>An independent model looks at screenshots and grades them against the success criteria. Needs image input.</small></span></label>
-        <label class="checkbox-line"><input id="auto-improve" type="checkbox"><span><b>Improve once when a review fails</b><small>Runs one improve edit automatically. It costs about as much as one edit.</small></span></label>
-        <label class="field-label" for="review-model">Review model <span>Optional</span></label>
+        <label class="checkbox-line"><input id="auto-improve" type="checkbox"><span><b>Improve once when a review fails</b><small>Runs one improve edit automatically. Costs about as much as one edit.</small></span></label>
+        <label class="field-label" for="review-model">Review model <span>Optional · separate vision model</span></label>
         <div class="combo">
           <input id="review-model" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="review-model-options" maxlength="200" autocomplete="off" spellcheck="false" placeholder="Same as the main model">
           <button type="button" class="combo-toggle" tabindex="-1" aria-label="Show models for review"><span aria-hidden="true">▾</span></button>
           <ul class="combo-list" id="review-model-options" role="listbox" aria-label="Models" hidden></ul>
         </div>
-        <p class="field-hint">A different model that accepts images judges more independently.</p>
+        <p class="field-hint">A separate model that accepts images judges more independently, even if the main model is text-only.</p>
+        <p class="settings-test-result" id="settings-test-result" role="status" aria-live="polite" hidden></p>
         <p class="settings-warning" id="settings-warning" role="status"></p>
         <p class="settings-error" id="settings-error" role="alert" hidden></p>
         <div class="settings-actions">
           <button type="button" class="button-text" id="clear-key-button">Clear saved key</button>
-          <button class="button-primary" type="submit">Save settings <span aria-hidden="true">↗</span></button>
+          <div class="settings-actions-right">
+            <button type="button" class="button-secondary" id="test-settings-button">Test connection</button>
+            <button class="button-primary" type="submit">Save settings <span aria-hidden="true">↗</span></button>
+          </div>
         </div>
       </form>
     </div>
@@ -328,7 +383,7 @@
       <p class="settings-description">Turns this version and the edits that led to it into a skill. An agent, or this studio later, can follow it to make new pieces in the same style for a different subject.</p>
       <form id="skill-form">
         <label class="field-label" for="skill-focus">What should the skill focus on? <span>Optional</span></label>
-        <textarea id="skill-focus" class="grow" rows="2" maxlength="1000" placeholder="For example: the 3D card build and the letterpress finish, not the copy"></textarea>
+        <textarea id="skill-focus" class="grow" rows="2" maxlength="1000" placeholder="Optional: name the specific aesthetic, layout, or technical craft to emphasize"></textarea>
         <h3 class="settings-group">Include</h3>
         <label class="checkbox-line"><input id="skill-lineage" type="checkbox"><span><b>My brief and edit notes</b><small>Adds references/lineage.md with your own words. Links are removed.</small></span></label>
         <label class="checkbox-line"><input id="skill-reference" type="checkbox"><span><b>Reference image</b><small>Adds the image you attached to this study.</small></span></label>
@@ -384,7 +439,7 @@
           <b id="review-score-value">–</b><span>of 10</span>
         </div>
         <div class="review-head-copy">
-          <p class="overline">Independent review <span id="review-model"></span></p>
+          <p class="overline">Independent review <span id="review-dialog-model"></span></p>
           <h2 id="review-title">Review</h2>
           <p class="review-verdict" id="review-verdict"></p>
           <p class="review-summary" id="review-summary"></p>
@@ -403,7 +458,7 @@
         <div class="criteria-grid" id="criteria-grid"></div>
         <div class="criteria-editor" id="criteria-editor" hidden>
           <ul class="criteria-chips" id="criteria-chips"></ul>
-          <form class="criteria-add" id="criteria-add"><input id="criteria-input" maxlength="200" placeholder="Add a criterion, for example: the flower is visible on the card front"><button class="button-secondary" type="submit">Add</button></form>
+          <form class="criteria-add" id="criteria-add"><input id="criteria-input" maxlength="200" placeholder="Add a checkable criterion visible on screen or after one interaction"><button class="button-secondary" type="submit">Add</button></form>
           <div class="settings-actions"><span class="field-hint">Criteria apply to every later version of this direction.</span><button type="button" class="button-primary" id="criteria-save">Save criteria</button></div>
         </div>
       </section>
@@ -455,7 +510,23 @@
     <form method="dialog" class="dialog-chrome"><button class="dialog-close" aria-label="Close details">×</button></form>
     <div class="settings-content">
       <p class="overline">This study</p>
-      <h2 id="details-title">Details</h2>
+      <h2 id="details-title">Study details</h2>
+      <form class="study-edit-form" id="study-edit-form">
+        <label class="field-label" for="details-project-title">Title</label>
+        <input id="details-project-title" maxlength="100" required>
+        <label class="field-label" for="details-project-brief">Brief</label>
+        <textarea id="details-project-brief" rows="4" maxlength="5000" required></textarea>
+        <div class="study-edit-actions">
+          <button type="button" class="button-text danger-text" id="delete-project-button">Delete study</button>
+          <button type="submit" class="button-secondary" id="save-study-button">Save changes</button>
+        </div>
+        <p class="settings-error" id="details-error" role="alert" hidden></p>
+      </form>
+      <div class="details-direction" id="details-direction" hidden>
+        <p class="overline">Active direction</p>
+        <h3 id="details-direction-title"></h3>
+        <p id="details-direction-thesis"></p>
+      </div>
       <section class="project-assets" aria-labelledby="project-assets-title">
         <div class="asset-heading">
           <div><p class="overline">Available to this study</p><h3 id="project-assets-title">Prototype files</h3></div>
@@ -478,7 +549,10 @@
       <span class="activity-symbol" id="activity-symbol"></span>
     </span>
     <div class="activity-copy">
-      <p class="activity-title" id="activity-title" role="status" aria-live="polite" aria-atomic="true"></p>
+      <div class="activity-head-row">
+        <p class="activity-title" id="activity-title" role="status" aria-live="polite" aria-atomic="true"></p>
+        <button type="button" class="button-text activity-cancel" id="activity-cancel" hidden>Stop</button>
+      </div>
       <p class="activity-detail" id="activity-detail" hidden></p>
       <span class="activity-elapsed" id="activity-elapsed" hidden></span>
       <ol class="build-steps" id="build-steps" aria-label="Build steps" hidden></ol>
@@ -497,6 +571,6 @@
       </details>
     </div>
   </aside>
-  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+  <div class="toast" id="toast" popover="manual" role="status" aria-live="polite" hidden></div>
 </body>
 </html>
