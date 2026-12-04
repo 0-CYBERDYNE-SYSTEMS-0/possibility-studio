@@ -69,3 +69,7 @@ After every saved version, a separate model call reads the saved source and repo
 Long builds stream from the provider. The activity panel shows the build steps with a timer for each, an approximate token count against the output budget, and tokens per second. Open "Watch the build" to read the code as it arrives or to see a static draft preview. Progress is kept in memory only, so it is gone after a restart.
 
 Press Inspect (or Alt+I), then click a part of the prototype in the canvas. Each pick becomes a chip above the refine box (up to five). The refine request sends the picked parts, and the model is told to change only those. Generated pages carry data-component names, so chips read as "card-list" and not as raw tags. The inspector script is added to the preview only, never to saved source or exports.
+
+## License
+
+MIT. See LICENSE. The bundled Three.js runtime keeps its own license in `studio/static/vendor/THREE-LICENSE.txt`.
