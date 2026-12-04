@@ -29,8 +29,7 @@ async def browser_check(source: str) -> dict[str, Any]:
     try:
         from playwright.async_api import async_playwright
     except ImportError:
-        result["errors"] = ["Playwright is not installed."]
-        return result
+        async_playwright = None
 
     errors: list[str] = []
     try:
@@ -51,6 +50,9 @@ async def browser_check(source: str) -> dict[str, Any]:
                     )
                 )
         return result
+    except ImportError:
+        result["errors"] = ["Playwright is not installed."]
+        return result
     except Exception as exc:
         result["status"] = "unavailable"
         result["errors"] = ["Browser check unavailable: " + str(exc)[:250]]
@@ -58,6 +60,8 @@ async def browser_check(source: str) -> dict[str, Any]:
 
 
 async def _check_in_chromium(async_playwright, source: str, errors: list[str]) -> dict[str, Any]:
+    if async_playwright is None:
+        raise ImportError("Playwright is not installed.")
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch(headless=True)
         try:
