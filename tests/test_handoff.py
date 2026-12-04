@@ -10,7 +10,7 @@ from test_workflow import (
     PROVIDER_URL,
     artifact_html,
     artifact_payload,
-    client,
+    client,  # noqa: F401
     configure_provider,
     create_project,
     directions_payload,

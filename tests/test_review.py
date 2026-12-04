@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import time
 
-import pytest
 from fastapi.testclient import TestClient
 
 from studio import app as app_module
@@ -14,7 +13,7 @@ from studio.store import connect
 from test_workflow import (
     PROVIDER_URL,
     ORIGIN,
-    client,
+    client,  # noqa: F401
     configure_provider,
     create_project,
     install_provider_mock,

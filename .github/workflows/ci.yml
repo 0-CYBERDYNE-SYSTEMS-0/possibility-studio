@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-and-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install package and dev dependencies
+        run: python -m pip install -e ".[dev]"
+
+      - name: Lint Python (Ruff)
+        run: ruff check studio tests
+
+      - name: Check frontend JavaScript syntax
+        run: node --check studio/static/app.js studio/static/board.js studio/static/picker.js studio/static/theme.js
+
+      - name: Verify DOM ID integrity
+        run: |
+          python -c '
+          import collections, pathlib, re
+          html = pathlib.Path("studio/static/index.html").read_text()
+          js = pathlib.Path("studio/static/app.js").read_text()
+          ids = re.findall(r"\bid=\"([^\"]+)\"", html)
+          dupes = {k: v for k, v in collections.Counter(ids).items() if v > 1}
+          assert not dupes, f"Duplicate IDs in index.html: {dupes}"
+          missing = sorted(set(re.findall(r"\$\(\s*\"#([a-zA-Z0-9_-]+)\"\s*\)", js)) - set(ids))
+          assert not missing, f"Missing IDs in index.html: {missing}"
+          print("DOM ID integrity OK")
+          '
+
+      - name: Run offline pytest suite
+        run: pytest -q

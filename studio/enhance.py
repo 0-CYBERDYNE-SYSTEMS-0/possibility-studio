@@ -7,7 +7,6 @@ import time
 from typing import AsyncIterator
 
 from .provider import ProviderError, chat_completion
-from .theme import parse_theme
 
 MAX_TOKENS = 16000
 THINKING_INTERVAL = 0.4
@@ -114,7 +113,12 @@ def grounding(direction: dict, source: str, instructions: list[str], brief: str 
         if direction.get(key):
             val = direction[key]
             lines.append(label + ": " + (json.dumps(val, ensure_ascii=False) if not isinstance(val, str) else val))
-    live_theme = parse_theme(source) if source else {"vars": [], "literals": []}
+    if source:
+        from .theme import parse_theme
+
+        live_theme = parse_theme(source)
+    else:
+        live_theme = {"vars": [], "literals": []}
     if live_theme["vars"]:
         live_vars = {item["name"]: item["value"] for item in live_theme["vars"][:12]}
         lines.append("Current live CSS color tokens: " + json.dumps(live_vars, ensure_ascii=False))

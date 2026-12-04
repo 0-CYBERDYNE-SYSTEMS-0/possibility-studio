@@ -363,7 +363,9 @@ def render_lineage_md(brief: str, instructions: list[str]) -> str:
 
 _FENCED_BLOCK_RE = re.compile(r"(`{3,})[^\n]*\n.*?\n\1", re.S)
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "0.0.0.0"})
-_AUTH_HEADER_RE = re.compile(r"(?i)\bauthorization\s*:|\bbearer\s+[A-Za-z0-9._~+/=-]{8,}")
+_AUTH_HEADER_RE = re.compile(
+    r"(?i)\bauthorization\s*:|\bbearer\s+[A-Za-z0-9._~+/=-]{8,}|\bsk-(?:proj-|ant-|or-v1-)?[A-Za-z0-9_-]{16,}"
+)
 
 
 def leaks_source(text: str, source: str) -> bool:

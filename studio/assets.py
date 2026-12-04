@@ -6,7 +6,6 @@ import html
 import json
 import re
 import struct
-import uuid
 from pathlib import Path
 from typing import Any
 

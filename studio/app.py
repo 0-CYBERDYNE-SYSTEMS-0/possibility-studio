@@ -1463,7 +1463,6 @@ async def _generate_artifact(
         else:
             user_content += "\nExisting source:\n" + parent_html
     messages.append({"role": "user", "content": user_content})
-    features = {"3d": requested_3d, "video": requested_video}
     _set_operation_stage(root, operation_id, "generating")
     live.start(operation_id, "generating", config.code_max_tokens)
     response = await chat_completion(

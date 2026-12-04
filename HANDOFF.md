@@ -1,6 +1,16 @@
 # HANDOFF — read this first
 
-## Current entry — 2026-11-26, earlier UI restored, adaptive taste prompts, searchable model field
+## Current entry — 2026-12-04, full product audit, adaptive creative pipelines, viewport/zoom/settings polish, CI/CD & `main` merge
+
+- **Restore point:** untouched pre-audit snapshot preserved at `origin/build-board` and annotated tag `restore/pre-audit-2026-12-04` (`d093d8d`). History joined cleanly with `origin/main` while preserving `LICENSE` and README license section.
+- **Full findings & commercialization roadmap:** recorded in `GAPS.md` (all 25 audit findings `G1–G10` and `U1–U15` fixed and verified; remaining paid-product milestones cataloged in Section 4).
+- **Creative pipelines (`4b0e2d4`):** removed hardcoded editorial dogma from `enhance.py`, `CRAFT_STANDARD`, `DIRECTIONS`, and `review.py`; grounded edits with brief, direction, live CSS color tokens, lineage, and narrow screenshots; solved review's static-screenshot vs motion catch-22 and added `criteria_superseded` + empty `improvements` on `ship`; fixed PRNG seed false colors in `theme.py` (`0x5eed1a`/`0xc0ffee`/`0xbeef01`), `_feature_requests` (`"video game"` / negations), `_clean_type`, `artifact.py` prose false positives, and `skills.py` secret-scan false positives.
+- **Backend & Settings (`d7f83f4`):** added mainstream presets (OpenAI, Gemini, DeepSeek, xAI, Groq, Mistral, Together, Ollama, LM Studio), URL auto-normalization, `POST /api/provider-models` (unsaved URL/key + vision badges + refresh), `POST /api/settings/test`, actionable scrubbed 401/402/404/429 errors, `<think>` & `reasoning_details` streaming, `PATCH/DELETE /api/projects/{id}`, `POST /api/operations/{id}/cancel`, SQLite WAL mode, lazy asset inlining, slugged HTML export filenames, and `frame-ancestors 'none'` headers.
+- **Frontend UI/UX (`1d0c95f`):** true Preview Viewport Switcher (`Fill`/`1280`/`768`/`390` + `⇄` portrait/landscape flip) and real non-destructive zoom (`⌘+`/`⌘-`/`⌘0`), Settings dialog overhaul (compact grids, Show/Hide key, token presets, browser readiness, Test connection, combobox above sticky footer), top-layer toast popovers, Study Details rename/delete/active direction, Projects search & version counts, mobile portrait/landscape/320px polish (68.6% usable stage in landscape phone), color picker accessibility & inline theme save, Focus mode two-way sync, and fixed duplicate `#review-model` ID.
+- **Verification & CI:** `175/175` offline pytest (`tests/test_audit_fixes.py` added), `22/22` live Playwright checks, `ruff check studio tests` clean, `node --check` clean, and `.github/workflows/ci.yml` runs on push/PR to `main`.
+- **Server note:** restart your local port `8310` server (after verifying no operations are queued/running) to load the updated backend and static files.
+
+## Earlier entry — 2026-11-26, earlier UI restored, adaptive taste prompts, searchable model field
 
 - The owner rejected `39b9087` (warm near-black theme, `motion.js`, `craft.js` motion buttons) and the fixed motion checklist in `CRAFT_STANDARD`. The slate navy UI from `422667d` is restored, with the later functional fixes kept: the model list, Prism, one Export menu (a sheet on phones) and 320 px fixes.
 - `CRAFT_STANDARD` is now taste judgment (one signature move, motion amount from the subject, swap test, copy rules). The directions prompt no longer forces motion. The review prompt scores motion only when asked for.

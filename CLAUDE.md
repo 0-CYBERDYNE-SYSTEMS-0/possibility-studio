@@ -24,7 +24,7 @@ python3 -m venv .venv && .venv/bin/python -m pip install -e '.[dev]'
 .venv/bin/python -m pytest tests/test_workflow.py::test_name -q   # single test
 ```
 
-Lint: `ruff` is configured in `pyproject.toml` (line length 100) but is not in the `dev` extras. Install it first: `.venv/bin/python -m pip install ruff && .venv/bin/python -m ruff check studio tests`.
+Lint: `ruff` is included in `dev` extras (`pyproject.toml` configures line length 100 and `[tool.ruff.lint]`). Run `.venv/bin/python -m ruff check studio tests`. GitHub Actions CI (`.github/workflows/ci.yml`) runs Ruff, `node --check` on `studio/static/*.js`, DOM ID integrity checks, and offline `pytest -q`.
 
 There is no build step and no JS toolchain. The UI is plain `studio/static/`: `index.html`, `app.js` (workbench), `board.js` (live build board), `picker.js` (color picker), `studio.css`, `theme.js`, and `vendor/studio-three.js`.
 

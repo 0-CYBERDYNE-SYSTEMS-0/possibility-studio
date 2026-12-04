@@ -11,7 +11,7 @@ from pathlib import Path
 from studio import app as app_module
 from test_workflow import (
     API_KEY,
-    client,
+    client,  # noqa: F401
     configure_provider,
     create_project,
     install_provider_mock,

@@ -407,19 +407,29 @@ async def _post_stream(
                     delta = choices[0].get("delta") or {}
                     piece = delta.get("content")
                     if isinstance(piece, str) and piece:
-                        if "<think>" in piece:
+                        if not in_think_tag and "<think>" in piece:
+                            before, rest = piece.split("<think>", 1)
+                            if before:
+                                pieces.append(before)
+                                on_delta(before)
                             in_think_tag = True
+                            piece = rest
                         if in_think_tag:
-                            on_delta(piece, reasoning=True)
-                            reasoning_chars += len(piece)
                             if "</think>" in piece:
+                                thought_part, after = piece.split("</think>", 1)
+                                if thought_part:
+                                    on_delta(thought_part, reasoning=True)
+                                    reasoning_chars += len(thought_part)
                                 in_think_tag = False
-                                after = piece.split("</think>", 1)[1]
                                 if after:
                                     pieces.append(after)
                                     on_delta(after)
-                            elif reasoning_limit and not pieces and reasoning_chars // 4 > reasoning_limit:
-                                return 200, "", REASONING_LIMIT, b""
+                            else:
+                                if piece:
+                                    on_delta(piece, reasoning=True)
+                                    reasoning_chars += len(piece)
+                                if reasoning_limit and not pieces and reasoning_chars // 4 > reasoning_limit:
+                                    return 200, "", REASONING_LIMIT, b""
                         else:
                             pieces.append(piece)
                             on_delta(piece)

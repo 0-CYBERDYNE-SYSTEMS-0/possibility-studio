@@ -6,7 +6,7 @@ import pytest
 
 from test_workflow import (
     artifact_payload,
-    client,
+    client,  # noqa: F401
     configure_provider,
     create_project,
     install_provider_mock,

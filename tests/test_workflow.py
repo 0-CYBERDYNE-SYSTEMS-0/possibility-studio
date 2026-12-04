@@ -1271,7 +1271,7 @@ def test_refine_continues_when_capture_fails(client, monkeypatch):
 
 def test_suggestions_use_bounded_output_cap(client, monkeypatch):
     caps = []
-    delegate = install_provider_mock(monkeypatch)
+    install_provider_mock(monkeypatch)
     original = app_module.chat_completion
     async def spy(config, messages, *, max_tokens, **kwargs):
         if "creative director" in messages[0]["content"] and "exactly three materially different" not in messages[0]["content"]:

@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 
 from test_skills import build_revision
-from test_workflow import client, configure_provider, same_origin
+from test_workflow import client, configure_provider, same_origin  # noqa: F401
 from studio import enhance as enhance_module
 from studio.provider import ProviderError
 

@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 from . import app as core
 from .artifact import validate_html
 from .assets import render_assets
-from .store import connect, json_dump, json_load
+from .store import connect, json_load
 
 MAX_CHANGES = 64
 MAX_LITERALS = 24
