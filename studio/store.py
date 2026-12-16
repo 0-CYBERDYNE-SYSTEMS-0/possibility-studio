@@ -173,6 +173,80 @@ def init_db(root: Path) -> None:
                 criteria_json TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS provider_profiles (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+                provider_url TEXT NOT NULL,
+                model TEXT NOT NULL,
+                api_key TEXT NOT NULL DEFAULT '',
+                vision_supported INTEGER NOT NULL CHECK (vision_supported IN (0, 1)),
+                code_max_tokens INTEGER NOT NULL CHECK (code_max_tokens BETWEEN 2000 AND 128000),
+                reasoning_effort TEXT NOT NULL CHECK (reasoning_effort IN ('', 'none', 'low', 'medium', 'high', 'max')),
+                request_timeout INTEGER NOT NULL CHECK (request_timeout BETWEEN 30 AND 3600),
+                input_usd_micros_per_million INTEGER CHECK (input_usd_micros_per_million >= 0),
+                output_usd_micros_per_million INTEGER CHECK (output_usd_micros_per_million >= 0),
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                CHECK ((input_usd_micros_per_million IS NULL) = (output_usd_micros_per_million IS NULL))
+            );
+            CREATE TABLE IF NOT EXISTS provider_roles (
+                role TEXT PRIMARY KEY CHECK (role IN ('main', 'review', 'auxiliary')),
+                profile_id TEXT NOT NULL REFERENCES provider_profiles(id) ON DELETE RESTRICT
+            );
+            CREATE TABLE IF NOT EXISTS study_budgets (
+                project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+                limit_usd_micros INTEGER NOT NULL CHECK (limit_usd_micros >= 0)
+            );
+            CREATE TABLE IF NOT EXISTS provider_attempts (
+                id TEXT PRIMARY KEY,
+                call_id TEXT NOT NULL,
+                attempt_no INTEGER NOT NULL CHECK (attempt_no > 0),
+                project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+                operation_id TEXT REFERENCES operations(id) ON DELETE SET NULL,
+                revision_id TEXT REFERENCES revisions(id) ON DELETE SET NULL,
+                review_id TEXT REFERENCES reviews(id) ON DELETE SET NULL,
+                purpose TEXT NOT NULL,
+                role TEXT NOT NULL CHECK (role IN ('main', 'review', 'auxiliary')),
+                profile_id TEXT,
+                profile_name TEXT,
+                model TEXT NOT NULL,
+                reported_model TEXT,
+                status TEXT NOT NULL CHECK (status IN ('reserved', 'reported', 'unknown', 'rejected')),
+                prompt_tokens INTEGER CHECK (prompt_tokens >= 0),
+                completion_tokens INTEGER CHECK (completion_tokens >= 0),
+                reasoning_tokens INTEGER CHECK (reasoning_tokens >= 0),
+                input_usd_micros_per_million INTEGER,
+                output_usd_micros_per_million INTEGER,
+                reserved_usd_micros INTEGER CHECK (reserved_usd_micros >= 0),
+                estimated_usd_micros INTEGER CHECK (estimated_usd_micros >= 0),
+                created_at TEXT NOT NULL,
+                finished_at TEXT,
+                UNIQUE(call_id, attempt_no)
+            );
+            CREATE INDEX IF NOT EXISTS attempt_day ON provider_attempts(created_at);
+            CREATE INDEX IF NOT EXISTS attempt_study ON provider_attempts(project_id, created_at);
+            CREATE INDEX IF NOT EXISTS attempt_revision ON provider_attempts(revision_id, created_at);
+            CREATE INDEX IF NOT EXISTS attempt_operation ON provider_attempts(operation_id);
+            CREATE INDEX IF NOT EXISTS attempt_review ON provider_attempts(review_id);
+            CREATE TABLE IF NOT EXISTS revision_snapshots (
+                revision_id TEXT NOT NULL REFERENCES revisions(id) ON DELETE CASCADE,
+                preset TEXT NOT NULL CHECK (preset IN ('desktop', 'mobile', 'card')),
+                fingerprint TEXT NOT NULL,
+                status TEXT NOT NULL CHECK (status IN ('pending', 'ready', 'failed')),
+                path TEXT,
+                sha256 TEXT,
+                width INTEGER,
+                height INTEGER,
+                error TEXT,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (revision_id, preset)
+            );
+            CREATE TABLE IF NOT EXISTS asset_aliases (
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                alias_id TEXT NOT NULL,
+                asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+                PRIMARY KEY (project_id, alias_id)
+            );
             """
         )
         operation_columns = {
@@ -184,6 +258,17 @@ def init_db(root: Path) -> None:
             db.execute("ALTER TABLE operations ADD COLUMN stage TEXT")
         if "partial_output" not in operation_columns:
             db.execute("ALTER TABLE operations ADD COLUMN partial_output TEXT")
+        asset_columns = {row["name"] for row in db.execute("PRAGMA table_info(assets)").fetchall()}
+        if "retired_at" not in asset_columns:
+            db.execute("ALTER TABLE assets ADD COLUMN retired_at TEXT")
+        db.execute(
+            "CREATE INDEX IF NOT EXISTS asset_active_project ON assets(project_id) WHERE retired_at IS NULL"
+        )
+        alternative_columns = {
+            row["name"] for row in db.execute("PRAGMA table_info(alternatives)").fetchall()
+        }
+        if "origin_json" not in alternative_columns:
+            db.execute("ALTER TABLE alternatives ADD COLUMN origin_json TEXT")
         columns = {row["name"] for row in db.execute("PRAGMA table_info(revisions)").fetchall()}
         for name in (
             "provider_url", "reference_path", "reference_type", "reference_sha256",
@@ -199,6 +284,9 @@ def init_db(root: Path) -> None:
         ):
             if name not in columns:
                 db.execute("ALTER TABLE revisions ADD COLUMN " + name + " " + declaration)
+        review_columns = {row["name"] for row in db.execute("PRAGMA table_info(reviews)")}
+        if "error_code" not in review_columns:
+            db.execute("ALTER TABLE reviews ADD COLUMN error_code TEXT")
 
 
 def mark_unfinished_interrupted(root: Path) -> int:
@@ -236,6 +324,25 @@ def mark_unfinished_interrupted(root: Path) -> int:
                 error = 'The studio restarted before the review finished.',
                 updated_at = ?
             WHERE status IN ('pending', 'running')
+            """,
+            (stamp,),
+        )
+        db.execute(
+            """
+            UPDATE provider_attempts
+            SET status = 'unknown',
+                finished_at = ?
+            WHERE status = 'reserved'
+            """,
+            (stamp,),
+        )
+        db.execute(
+            """
+            UPDATE revision_snapshots
+            SET status = 'failed',
+                error = 'The studio restarted before this snapshot finished.',
+                updated_at = ?
+            WHERE status = 'pending'
             """,
             (stamp,),
         )

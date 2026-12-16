@@ -39,6 +39,7 @@ PREVIEW_INSPECTOR = """
 (() => {
   let on = false;
   let outline = null;
+  let badge = null;
   const send = (payload) => parent.postMessage(payload, "*");
   const describe = (node) => {
     const parts = [];
@@ -59,14 +60,37 @@ PREVIEW_INSPECTOR = """
       text: (node.innerText || node.getAttribute("aria-label") || "").trim().replace(/\\s+/g, " ").slice(0, 120),
     };
   };
-  const mark = (node) => {
+  const ensureOverlay = () => {
     if (!outline) {
       outline = document.createElement("div");
-      outline.style.cssText = "position:fixed;z-index:2147483647;pointer-events:none;border:2px solid #c2410c;background:rgba(194,65,12,.12)";
+      outline.style.cssText = "position:fixed;z-index:2147483647;pointer-events:none;box-sizing:border-box;border:1.5px solid #c75537;background:rgba(199,85,55,.11);box-shadow:0 0 0 1px rgba(255,255,255,.65);transition:top 60ms cubic-bezier(.16,1,.3,1),left 60ms cubic-bezier(.16,1,.3,1),width 60ms cubic-bezier(.16,1,.3,1),height 60ms cubic-bezier(.16,1,.3,1);display:none";
+      badge = document.createElement("span");
+      badge.style.cssText = "position:absolute;left:-1.5px;top:-22px;display:inline-flex;align-items:center;gap:5px;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:2px 7px;background:#202b29;color:#fbf9f3;border:1px solid #c75537;font:600 10px/15px ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.02em;box-shadow:0 4px 12px rgba(0,0,0,.22)";
+      outline.append(badge);
       document.documentElement.append(outline);
     }
+  };
+  const mark = (node) => {
+    ensureOverlay();
     const box = node.getBoundingClientRect();
+    const owner = node.closest("[data-component]");
+    const comp = owner ? owner.getAttribute("data-component") : "";
+    const tag = node.tagName.toLowerCase();
+    const dims = Math.round(box.width) + "×" + Math.round(box.height);
+    badge.textContent = (comp ? comp + " · " : "") + "<" + tag + ">  " + dims;
+    badge.style.top = box.top < 28 ? "2px" : "-22px";
+    badge.style.left = box.left > window.innerWidth - 220 ? "auto" : "-1.5px";
+    badge.style.right = box.left > window.innerWidth - 220 ? "-1.5px" : "auto";
     Object.assign(outline.style, { display: "block", top: box.top + "px", left: box.left + "px", width: box.width + "px", height: box.height + "px" });
+  };
+  const pulsePick = (node) => {
+    const box = node.getBoundingClientRect();
+    const flash = document.createElement("div");
+    flash.style.cssText = "position:fixed;z-index:2147483647;pointer-events:none;box-sizing:border-box;border:2px solid #c75537;background:rgba(199,85,55,.22);transition:transform 260ms cubic-bezier(.16,1,.3,1),opacity 260ms ease";
+    Object.assign(flash.style, { top: box.top + "px", left: box.left + "px", width: box.width + "px", height: box.height + "px" });
+    document.documentElement.append(flash);
+    requestAnimationFrame(() => { flash.style.transform = "scale(1.03)"; flash.style.opacity = "0"; });
+    setTimeout(() => flash.remove(), 290);
   };
   const setOn = (value) => {
     on = value;
@@ -112,10 +136,34 @@ PREVIEW_INSPECTOR = """
       if (saved.size) themeSaved.set(style, saved);
     }
   };
+  let syncScroll = false;
+  let ignoreScrollUntil = 0;
+  const scrollRatios = () => {
+    const doc = document.documentElement;
+    const maxX = Math.max(0, doc.scrollWidth - window.innerWidth);
+    const maxY = Math.max(0, doc.scrollHeight - window.innerHeight);
+    return {
+      xRatio: maxX > 0 ? window.scrollX / maxX : 0,
+      yRatio: maxY > 0 ? window.scrollY / maxY : 0,
+    };
+  };
+  const applyScrollRatio = (xRatio, yRatio) => {
+    const doc = document.documentElement;
+    const maxX = Math.max(0, doc.scrollWidth - window.innerWidth);
+    const maxY = Math.max(0, doc.scrollHeight - window.innerHeight);
+    ignoreScrollUntil = Date.now() + 80;
+    window.scrollTo(Math.round((Number(xRatio) || 0) * maxX), Math.round((Number(yRatio) || 0) * maxY));
+  };
+  addEventListener("scroll", () => {
+    if (!syncScroll || Date.now() < ignoreScrollUntil) return;
+    send({ type: "possibility-studio-scroll", ...scrollRatios() });
+  }, { passive: true });
   addEventListener("message", (event) => {
     if (event.source !== parent || !event.data) return;
     if (event.data.type === "possibility-studio-inspect") setOn(!!event.data.on);
     if (event.data.type === "possibility-studio-theme") applyTheme(event.data);
+    if (event.data.type === "possibility-studio-sync-scroll") syncScroll = !!event.data.on;
+    if (event.data.type === "possibility-studio-scroll-to") applyScrollRatio(event.data.xRatio, event.data.yRatio);
   });
   addEventListener("mousemove", (event) => { if (on && event.target.nodeType === 1) mark(event.target); }, true);
   addEventListener("mouseleave", () => { if (outline) outline.style.display = "none"; });
@@ -123,18 +171,31 @@ PREVIEW_INSPECTOR = """
     if (!on || event.target.nodeType !== 1) return;
     event.preventDefault();
     event.stopPropagation();
+    pulsePick(event.target);
     send(describe(event.target));
   }, true);
   addEventListener("keydown", (event) => {
+    if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === "k") {
+      event.preventDefault();
+      send({ type: "possibility-studio-command" });
+      return;
+    }
     if (event.key === "Escape") {
       if (on) send({ type: "possibility-studio-inspect-exit" });
       else send({ type: "possibility-studio-escape" });
     }
     if (event.altKey && event.code === "KeyI") send({ type: "possibility-studio-inspect-toggle" });
-    if (!event.altKey && !event.ctrlKey && !event.metaKey && event.key.toLowerCase() === "f") {
-      const tag = (event.target && event.target.tagName || "").toLowerCase();
-      if (tag !== "input" && tag !== "textarea" && tag !== "select" && !(event.target && event.target.isContentEditable)) {
+    const tag = (event.target && event.target.tagName || "").toLowerCase();
+    const inField = tag === "input" || tag === "textarea" || tag === "select" || !!(event.target && event.target.isContentEditable);
+    if (!inField && !event.ctrlKey && !event.metaKey) {
+      if (!event.altKey && event.key.toLowerCase() === "f") {
         send({ type: "possibility-studio-focus-toggle" });
+      } else if ((!event.altKey && event.key === "[") || (event.altKey && event.key === "ArrowLeft")) {
+        event.preventDefault();
+        send({ type: "possibility-studio-step-rev", delta: -1 });
+      } else if ((!event.altKey && event.key === "]") || (event.altKey && event.key === "ArrowRight")) {
+        event.preventDefault();
+        send({ type: "possibility-studio-step-rev", delta: 1 });
       }
     }
   }, true);

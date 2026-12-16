@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import re
 import time
 from typing import AsyncIterator
 
 from .provider import ProviderError, chat_completion
+from .telemetry import BudgetExceededError
 
 MAX_TOKENS = 16000
 THINKING_INTERVAL = 0.4
@@ -159,18 +161,55 @@ def _line(payload: dict) -> str:
     return json.dumps(payload, ensure_ascii=False) + "\n"
 
 
-async def stream(config, messages: list[dict]) -> AsyncIterator[str]:
+async def stream(config, messages: list[dict], *, attempt_observer=None) -> AsyncIterator[str]:
     queue: asyncio.Queue = asyncio.Queue()
 
     def on_delta(text: str, reasoning: bool = False) -> None:
         queue.put_nowait(("thinking" if reasoning else "delta", text))
 
     async def run() -> None:
+        max_tokens = min(config.code_max_tokens, MAX_TOKENS)
         try:
-            response = await chat_completion(
-                config, messages, max_tokens=min(config.code_max_tokens, MAX_TOKENS), on_delta=on_delta
+            sig = inspect.signature(chat_completion)
+            accepts_observer = (
+                "attempt_observer" in sig.parameters
+                or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
             )
+            if attempt_observer is not None and accepts_observer:
+                response = await chat_completion(
+                    config,
+                    messages,
+                    max_tokens=max_tokens,
+                    on_delta=on_delta,
+                    attempt_observer=attempt_observer,
+                )
+            elif attempt_observer is not None:
+                handle = attempt_observer.before_attempt(1, {"messages": messages, "max_tokens": max_tokens})
+                try:
+                    response = await chat_completion(
+                        config, messages, max_tokens=max_tokens, on_delta=on_delta
+                    )
+                except Exception:
+                    attempt_observer.after_attempt(
+                        handle, status=0, usage=None, reported_model=None, outcome="unknown"
+                    )
+                    raise
+                u = response.get("usage") if isinstance(response, dict) else None
+                rm = response.get("reported_model") if isinstance(response, dict) else None
+                attempt_observer.after_attempt(
+                    handle,
+                    status=200,
+                    usage=u,
+                    reported_model=rm,
+                    outcome="reported" if u is not None else "unknown",
+                )
+            else:
+                response = await chat_completion(
+                    config, messages, max_tokens=max_tokens, on_delta=on_delta
+                )
             queue.put_nowait(("done", response["content"]))
+        except BudgetExceededError as exc:
+            queue.put_nowait(("budget_error", exc.as_payload()))
         except ProviderError as exc:
             queue.put_nowait(("error", str(exc)[:600]))
         except Exception:
@@ -180,7 +219,7 @@ async def stream(config, messages: list[dict]) -> AsyncIterator[str]:
     chunks, last = 0, 0.0
     try:
         while True:
-            kind, text = await queue.get()
+            kind, payload = await queue.get()
             if kind == "thinking":
                 chunks += 1
                 now = time.monotonic()
@@ -188,12 +227,15 @@ async def stream(config, messages: list[dict]) -> AsyncIterator[str]:
                     last = now
                     yield _line({"type": "thinking", "chunks": chunks})
             elif kind == "delta":
-                yield _line({"type": "delta", "text": text})
+                yield _line({"type": "delta", "text": payload})
             elif kind == "done":
-                yield _line({"type": "done", "text": clean_text(text)})
+                yield _line({"type": "done", "text": clean_text(payload)})
+                return
+            elif kind == "budget_error":
+                yield _line({"type": "error", "message": payload["detail"], **payload})
                 return
             else:
-                yield _line({"type": "error", "message": text})
+                yield _line({"type": "error", "message": payload})
                 return
     finally:
         task.cancel()

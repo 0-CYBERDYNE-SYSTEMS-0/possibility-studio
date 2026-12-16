@@ -210,3 +210,154 @@ def test_reasoning_limit_is_capped_at_32k_tokens(monkeypatch):
     with pytest.raises(ProviderError) as caught:
         asyncio.run(chat_completion(config(), [{"role": "user", "content": "x"}], max_tokens=128000, on_delta=lambda *a, **k: None))
     assert "about 32000 tokens" in str(caught.value) and len(calls) == 2
+
+
+def test_stream_disables_reasoning_when_low_effort_still_runs_away(monkeypatch):
+    """Binary thinking models (like hy4) ignore 'low' and only stop reasoning when effort='none'."""
+    sent: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body_json = json.loads(request.content)
+        sent.append(body_json)
+        if body_json.get("reasoning_effort") == "none":
+            body = sse(delta('{"directions": [1, 2, 3]}'), delta("", "stop"))
+        else:
+            body = sse(*[delta("", reasoning="loop " * 20) for _ in range(30)], delta("never read"))
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body)
+
+    patch_client(monkeypatch, handler)
+    settings = ProviderSettings(URL, "hy4", "key", False, reasoning_effort="medium")
+    result = asyncio.run(
+        chat_completion(
+            settings,
+            [{"role": "system", "content": "Create directions."}, {"role": "user", "content": "x"}],
+            max_tokens=200,
+            on_delta=lambda *a, **k: None,
+        )
+    )
+    assert result["content"] == '{"directions": [1, 2, 3]}'
+    assert [s.get("reasoning_effort") for s in sent] == ["medium", "low", "none"]
+
+
+def test_openrouter_reasoning_none_uses_enabled_false(monkeypatch):
+    sent: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body_json = json.loads(request.content)
+        sent.append(body_json)
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=sse(delta("ok"), delta("", "stop")),
+        )
+
+    patch_client(monkeypatch, handler)
+    router = ProviderSettings(
+        "https://openrouter.ai/api/v1/chat/completions", "hy4", "key", False, reasoning_effort="none"
+    )
+    result = asyncio.run(chat_completion(router, [{"role": "user", "content": "x"}], max_tokens=200, on_delta=lambda *a, **k: None))
+    assert result["content"] == "ok"
+    assert sent[0]["reasoning"] == {"enabled": False}
+    assert "reasoning_effort" not in sent[0]
+
+
+def test_stream_recovers_cleanly_when_provider_rejects_reasoning_none(monkeypatch):
+    # When a strict provider rejects reasoning_effort="none" on fallback with HTTP 400,
+    # it must NOT leak a raw HTTP 400; it should strip reasoning and continue cleanly.
+    strict_calls: list[dict] = []
+
+    def strict_handler(request: httpx.Request) -> httpx.Response:
+        body_json = json.loads(request.content)
+        strict_calls.append(body_json)
+        if body_json.get("reasoning_effort") == "none":
+            return httpx.Response(400, json={"error": {"message": "Invalid reasoning_effort value: none"}})
+        if len(strict_calls) == 1:
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=sse(*[delta("", reasoning="loop " * 20) for _ in range(30)]),
+            )
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=sse(delta("recovered"), delta("", "stop")),
+        )
+
+    patch_client(monkeypatch, strict_handler)
+    result = asyncio.run(
+        chat_completion(config(), [{"role": "user", "content": "x"}], max_tokens=200, on_delta=lambda *a, **k: None)
+    )
+    assert result["content"] == "recovered"
+    assert "reasoning_effort" not in strict_calls[-1]
+
+
+def test_stream_handles_split_think_tags_across_chunks(monkeypatch):
+    seen: list[tuple[str, bool]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = sse(
+            delta("<th"),
+            delta("ink>deep "),
+            delta("thought</"),
+            delta('think>{"ok": true}'),
+            delta("", "stop"),
+        )
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body)
+
+    patch_client(monkeypatch, handler)
+    result = asyncio.run(
+        chat_completion(
+            config(),
+            [{"role": "user", "content": "x"}],
+            max_tokens=200,
+            on_delta=lambda text, reasoning=False: seen.append((text, reasoning)),
+        )
+    )
+    assert result["content"] == '{"ok": true}'
+    reasoning_text = "".join(t for t, r in seen if r)
+    assert "deep thought" in reasoning_text
+
+
+def test_stream_detects_degenerate_reasoning_loop_before_cap(monkeypatch):
+    """A stuck repetition loop inside reasoning aborts early instead of waiting for 32k tokens."""
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        body_json = json.loads(request.content)
+        if body_json.get("reasoning_effort") == "none":
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=sse(delta("clean answer"), delta("", "stop")),
+            )
+        # Emit ~3,000 tokens of identical looping reasoning (far below 32,000 cap!)
+        chunk = "Need check palette and typography and schema again carefully. " * 2
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=sse(*[delta("", reasoning=chunk) for _ in range(120)]),
+        )
+
+    patch_client(monkeypatch, handler)
+    result = asyncio.run(
+        chat_completion(config(), [{"role": "user", "content": "x"}], max_tokens=128000, on_delta=lambda *a, **k: None)
+    )
+    assert result["content"] == "clean answer"
+    assert calls == 2
+
+
+def test_test_connection_succeeds_on_binary_reasoning_model(monkeypatch):
+    from studio.provider import test_connection
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body_json = json.loads(request.content)
+        if body_json.get("reasoning_effort") == "none":
+            return httpx.Response(200, json={"choices": [{"message": {"content": "OK"}, "finish_reason": "stop"}]})
+        return httpx.Response(200, json={"choices": [{"message": {"content": ""}, "finish_reason": "length"}]})
+
+    patch_client(monkeypatch, handler)
+    res = asyncio.run(test_connection(ProviderSettings(URL, "hy4", "key", False, reasoning_effort="medium")))
+    assert res["ok"] is True
+

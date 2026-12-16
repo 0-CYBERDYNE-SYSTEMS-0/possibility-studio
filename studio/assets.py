@@ -4,16 +4,22 @@ import base64
 import hashlib
 import html
 import json
+import os
 import re
 import struct
+import uuid
 from pathlib import Path
 from typing import Any
 
-from .store import connect
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import FileResponse
+
+from .store import connect, now
 
 
 MAX_ASSET_BYTES = 20 * 1024 * 1024
 MAX_PROJECT_ASSETS_BYTES = 50 * 1024 * 1024
+MAX_RENDER_ASSET_BYTES = 2 * MAX_PROJECT_ASSETS_BYTES
 ASSET_TYPES = {
     "image/png": ".png",
     "image/jpeg": ".jpg",
@@ -110,17 +116,235 @@ def asset_snapshot(root: Path, project_id: str) -> list[dict[str, Any]]:
     with connect(root) as db:
         rows = db.execute(
             "SELECT id,project_id,name,media_type,size,path,sha256 FROM assets "
-            "WHERE project_id=? ORDER BY created_at,id",
+            "WHERE project_id=? AND retired_at IS NULL ORDER BY created_at,id",
             (project_id,),
         ).fetchall()
     return [dict(row) for row in rows]
 
 
-def public_assets(assets: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return [
-        {"id": item["id"], "name": item["name"], "media_type": item["media_type"], "size": item["size"]}
-        for item in assets
-    ]
+def public_assets(assets: list[dict[str, Any]], project_id: str | None = None) -> list[dict[str, Any]]:
+    out = []
+    for item in assets:
+        entry: dict[str, Any] = {
+            "id": item["id"],
+            "name": item["name"],
+            "media_type": item["media_type"],
+            "size": item["size"],
+        }
+        pid = project_id or item.get("project_id")
+        if pid:
+            entry["url"] = f"/api/projects/{pid}/assets/{item['id']}"
+        out.append(entry)
+    return out
+
+
+def project_quota(root: Path, project_id: str) -> dict[str, int]:
+    with connect(root) as db:
+        if not db.execute("SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
+            raise HTTPException(404, "Project not found.")
+        return _quota_in_db(db, project_id)
+
+
+def _quota_in_db(db, project_id: str) -> dict[str, int]:
+    active_bytes = int(
+        db.execute(
+            "SELECT COALESCE(SUM(size),0) FROM assets WHERE project_id=? AND retired_at IS NULL",
+            (project_id,),
+        ).fetchone()[0]
+    )
+    retired_bytes = int(
+        db.execute(
+            "SELECT COALESCE(SUM(size),0) FROM assets WHERE project_id=? AND retired_at IS NOT NULL",
+            (project_id,),
+        ).fetchone()[0]
+    )
+    return {
+        "active_bytes": active_bytes,
+        "limit_bytes": MAX_PROJECT_ASSETS_BYTES,
+        "remaining_bytes": max(0, MAX_PROJECT_ASSETS_BYTES - active_bytes),
+        "retired_bytes": retired_bytes,
+        "asset_limit_bytes": MAX_ASSET_BYTES,
+    }
+
+
+def retire_asset(root: Path, project_id: str, asset_id: str) -> dict[str, Any]:
+    stamp = now()
+    with connect(root, immediate=True) as db:
+        if not db.execute("SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
+            raise HTTPException(404, "Project not found.")
+        row = db.execute(
+            "SELECT id, retired_at FROM assets WHERE id=? AND project_id=?",
+            (asset_id, project_id),
+        ).fetchone()
+        if not row:
+            raise HTTPException(404, "Asset not found.")
+        if row["retired_at"] is None:
+            db.execute(
+                "UPDATE assets SET retired_at=? WHERE id=? AND project_id=?",
+                (stamp, asset_id, project_id),
+            )
+            db.execute("UPDATE projects SET updated_at=? WHERE id=?", (stamp, project_id))
+        quota = _quota_in_db(db, project_id)
+    return {"id": asset_id, "deleted": True, "quota": quota}
+
+
+def replace_asset(
+    root: Path,
+    project_id: str,
+    asset_id: str,
+    name: str,
+    media_type: str,
+    data: bytes,
+) -> dict[str, Any]:
+    clean_name = clean_asset_name(name)
+    try:
+        canonical_type, extension = validate_asset(media_type, clean_name, data)
+    except ValueError as exc:
+        raise HTTPException(415, str(exc)) from exc
+    new_id = str(uuid.uuid4())
+    relative = Path("assets") / project_id / (new_id + extension)
+    target = root / relative
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_suffix(target.suffix + ".tmp")
+    temporary.write_bytes(data)
+    os.replace(temporary, target)
+    digest = hashlib.sha256(data).hexdigest()
+    stamp = now()
+    try:
+        with connect(root, immediate=True) as db:
+            if not db.execute("SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
+                raise HTTPException(404, "Project not found.")
+            existing = db.execute(
+                "SELECT id, size, retired_at FROM assets WHERE id=? AND project_id=?",
+                (asset_id, project_id),
+            ).fetchone()
+            if not existing or existing["retired_at"] is not None:
+                raise HTTPException(404, "Asset not found.")
+            active_total = int(
+                db.execute(
+                    "SELECT COALESCE(SUM(size),0) FROM assets WHERE project_id=? AND retired_at IS NULL",
+                    (project_id,),
+                ).fetchone()[0]
+            )
+            projected = active_total - int(existing["size"]) + len(data)
+            if projected > MAX_PROJECT_ASSETS_BYTES:
+                raise HTTPException(413, "This project has reached its 50 MB asset limit.")
+            db.execute(
+                "UPDATE assets SET retired_at=? WHERE id=? AND project_id=?",
+                (stamp, asset_id, project_id),
+            )
+            db.execute(
+                "INSERT INTO assets(id,project_id,name,media_type,size,path,sha256,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    new_id,
+                    project_id,
+                    clean_name,
+                    canonical_type,
+                    len(data),
+                    relative.as_posix(),
+                    digest,
+                    stamp,
+                ),
+            )
+            db.execute("UPDATE projects SET updated_at=? WHERE id=?", (stamp, project_id))
+            quota = _quota_in_db(db, project_id)
+    except Exception:
+        target.unlink(missing_ok=True)
+        raise
+    asset = {
+        "id": new_id,
+        "name": clean_name,
+        "media_type": canonical_type,
+        "size": len(data),
+        "url": f"/api/projects/{project_id}/assets/{new_id}",
+    }
+    return {"asset": asset, "replaced_id": asset_id, "quota": quota}
+
+
+def clear_reference(root: Path, project_id: str) -> dict[str, bool]:
+    stamp = now()
+    with connect(root, immediate=True) as db:
+        row = db.execute("SELECT id FROM projects WHERE id=?", (project_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Project not found.")
+        db.execute(
+            "UPDATE projects SET reference_path=NULL,reference_type=NULL,reference_sha256=NULL,updated_at=? WHERE id=?",
+            (stamp, project_id),
+        )
+    return {"attached": False}
+
+
+def register_lifecycle_routes(app: FastAPI) -> None:
+    @app.get("/api/projects/{project_id}/assets/quota")
+    async def get_project_asset_quota(project_id: str, request: Request):
+        return project_quota(request.app.state.data_dir, project_id)
+
+    @app.get("/api/projects/{project_id}/assets/{asset_id}")
+    @app.get("/api/projects/{project_id}/assets/{asset_id}/content")
+    async def get_project_asset_content(project_id: str, asset_id: str, request: Request):
+        root: Path = request.app.state.data_dir
+        with connect(root) as db:
+            row = db.execute(
+                """SELECT path, media_type, sha256 FROM assets
+                   WHERE project_id=? AND (id=? OR id=(
+                       SELECT asset_id FROM asset_aliases WHERE project_id=? AND alias_id=?
+                   )) ORDER BY (id=?) DESC LIMIT 1""",
+                (project_id, asset_id, project_id, asset_id, asset_id),
+            ).fetchone()
+        if not row:
+            raise HTTPException(404, "Asset not found.")
+        file_path = (root / row["path"]).resolve()
+        if not file_path.is_relative_to(root.resolve()) or not file_path.is_file():
+            raise HTTPException(404, "Asset file not found.")
+        return FileResponse(
+            file_path,
+            media_type=row["media_type"],
+            headers={
+                "Cache-Control": "private, max-age=3600",
+                "ETag": f'"{row["sha256"]}"',
+                "Content-Security-Policy": "default-src 'none'; sandbox",
+            },
+        )
+
+    @app.put("/api/projects/{project_id}/assets/{asset_id}")
+    async def put_project_asset(
+        project_id: str,
+        asset_id: str,
+        request: Request,
+        name: str = Query(default="Asset", max_length=1024),
+    ):
+        root: Path = request.app.state.data_dir
+        clean_name = clean_asset_name(name)
+        media_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        if media_type == "application/octet-stream" and clean_name.lower().endswith(".glb"):
+            media_type = "model/gltf-binary"
+        if media_type not in ASSET_TYPES:
+            raise HTTPException(415, "Attach a PNG, JPEG, WebP, MP4, WebM, or GLB asset.")
+        content_length = request.headers.get("content-length")
+        if content_length:
+            try:
+                declared_length = int(content_length)
+            except ValueError as exc:
+                raise HTTPException(400, "The asset size was invalid.") from exc
+            if declared_length < 0:
+                raise HTTPException(400, "The asset size was invalid.")
+            if declared_length > MAX_ASSET_BYTES:
+                raise HTTPException(413, "Each asset must be smaller than 20 MB.")
+        data = bytearray()
+        async for piece in request.stream():
+            data.extend(piece)
+            if len(data) > MAX_ASSET_BYTES:
+                raise HTTPException(413, "Each asset must be smaller than 20 MB.")
+        return replace_asset(root, project_id, asset_id, clean_name, media_type, bytes(data))
+
+    @app.delete("/api/projects/{project_id}/assets/{asset_id}")
+    async def delete_project_asset(project_id: str, asset_id: str, request: Request):
+        return retire_asset(request.app.state.data_dir, project_id, asset_id)
+
+    @app.delete("/api/projects/{project_id}/reference")
+    async def delete_project_reference(project_id: str, request: Request):
+        return clear_reference(request.app.state.data_dir, project_id)
 
 
 def render_assets(
@@ -133,7 +357,7 @@ def render_assets(
 ) -> str:
     by_id = {item["id"]: item for item in assets}
     raw_references = re.findall(r"studio-asset:([^\s\"'<>),;]+)", source_html, re.IGNORECASE)
-    referenced = set(raw_references)
+    referenced = {reference.lower() for reference in raw_references}
     for asset_id in referenced:
         if not ASSET_ID_RE.fullmatch(asset_id) or asset_id not in by_id:
             raise ValueError("The prototype refers to an asset that is not in this revision.")
@@ -154,6 +378,8 @@ def render_assets(
     )
     needed_ids = {item["id"] for item in assets} if uses_dynamic_dict else (referenced | {key.lower() for key in literal_keys})
 
+    if sum(by_id[asset_id]["size"] for asset_id in needed_ids) > MAX_RENDER_ASSET_BYTES:
+        raise ValueError("The version exceeds the combined render asset limit.")
     data_urls: dict[str, str] = {}
     for item in assets:
         if item["id"] not in needed_ids:
@@ -174,7 +400,7 @@ def render_assets(
 
     rendered = re.sub(
         r"studio-asset:([0-9a-f-]{36})",
-        lambda match: data_urls[match.group(1)],
+        lambda match: data_urls[match.group(1).lower()],
         source_html,
         flags=re.IGNORECASE,
     )

@@ -4,6 +4,7 @@ import asyncio
 import base64
 import hashlib
 import importlib.util
+import inspect
 import json
 import os
 import re
@@ -47,7 +48,9 @@ from .provider import (
 )
 from . import enhance as enhance_tools
 from . import handoff as handoff_tools
+from . import profiles as profile_store
 from . import skills as skill_tools
+from . import telemetry
 from .store import connect, data_path, init_db, json_dump, json_load, mark_unfinished_interrupted, now
 
 
@@ -175,15 +178,17 @@ class ProjectUpdateInput(BaseModel):
 
 
 class ProviderModelsInput(BaseModel):
-    provider_url: str = Field(max_length=1000)
+    provider_url: str = Field(default="", max_length=1000)
     api_key: str | None = Field(default=None, max_length=4096)
+    profile_id: str | None = Field(default=None, max_length=100)
     refresh: bool = False
 
 
 class TestSettingsInput(BaseModel):
-    provider_url: str = Field(max_length=1000)
-    model: str = Field(max_length=200)
+    provider_url: str = Field(default="", max_length=1000)
+    model: str = Field(default="", max_length=200)
     api_key: str | None = Field(default=None, max_length=4096)
+    profile_id: str | None = Field(default=None, max_length=100)
     clear_api_key: bool = False
     request_timeout: int = Field(default=30, ge=5, le=3600)
 
@@ -228,6 +233,7 @@ class EnhanceInput(BaseModel):
     mode: Literal["brief", "edit"]
     level: Literal["subtle", "bold", "extreme"]
     revision_id: str | None = Field(default=None, max_length=100)
+    project_id: str | None = Field(default=None, max_length=100)
 
 
 class SettingsInput(BaseModel):
@@ -237,19 +243,20 @@ class SettingsInput(BaseModel):
     api_key: str | None = Field(default=None, max_length=4096)
     clear_api_key: bool = False
     code_max_tokens: int = Field(default=12000, ge=2000, le=128000)
-    reasoning_effort: Literal["", "low", "medium", "high", "max"] = ""
+    reasoning_effort: Literal["", "none", "low", "medium", "high", "max"] = ""
     auto_repair: bool = True
     request_timeout: int = Field(default=180, ge=30, le=3600)
     review_model: str | None = Field(default=None, max_length=200)
     review_enabled: bool | None = None
     auto_improve: bool | None = None
+    auto_suggestions: bool | None = None
 
 
 def _review_setting_rows(body: SettingsInput) -> list[tuple[str, str]]:
     rows = []
     if body.review_model is not None:
         rows.append(("review_model", body.review_model.strip()))
-    for name in ("review_enabled", "auto_improve"):
+    for name in ("review_enabled", "auto_improve", "auto_suggestions"):
         value = getattr(body, name)
         if value is not None:
             rows.append((name, "true" if value else "false"))
@@ -266,15 +273,32 @@ def _same_origin(origin: str, request: Request) -> bool:
         if parsed.path or parsed.query or parsed.fragment:
             return False
         target = urlsplit(str(request.base_url))
-        origin_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        origin_port = parsed.port if parsed.port is not None else (443 if parsed.scheme == "https" else 80)
         target_port = target.port or (443 if target.scheme == "https" else 80)
         return (
-            parsed.scheme.lower() == target.scheme.lower()
+            origin == f"{parsed.scheme}://{parsed.netloc}"
+            and parsed.scheme.lower() == target.scheme.lower()
             and parsed.hostname.lower() == (target.hostname or "").lower()
             and origin_port == target_port
         )
     except ValueError:
         return False
+
+
+def _reuse_probe_key(config: ProviderSettings, target: str) -> str:
+    if not config.provider_url:
+        return ""
+    saved, url = urlsplit(config.provider_url), urlsplit(target)
+    defaults = {"http": 80, "https": 443}
+    try:
+        same_origin = (
+            saved.scheme == url.scheme and saved.hostname == url.hostname
+            and (saved.port if saved.port is not None else defaults.get(saved.scheme))
+            == (url.port if url.port is not None else defaults.get(url.scheme))
+        )
+    except ValueError:
+        return ""
+    return config.api_key if same_origin else ""
 
 
 def _response_headers(response: Response) -> None:
@@ -311,22 +335,155 @@ def _get_revision(root: Path, revision_id: str) -> dict[str, Any] | None:
     return dict(row) if row else None
 
 
-def _operation_public(row) -> dict[str, Any]:
-    return {
+def _estimate_prompt_tokens(payload: dict) -> int:
+    # Count the full serialized request, including schema, image data and fallback messages.
+    # This is a conservative admission estimate, not a provider tokenizer or billing quote.
+    return len(json_dump(payload).encode("utf-8")) + 256
+
+
+def _refinement_assets(root: Path, parent: dict) -> list[dict]:
+    active = asset_snapshot(root, parent["project_id"])
+    frozen = json_load(parent.get("assets_json")) or []
+    return list({item["id"]: item for item in (*active, *frozen)}.values())
+
+
+class _MeteredObserver:
+    def __init__(
+        self,
+        root: Path,
+        profile: profile_store.ResolvedProfile,
+        *,
+        purpose: str,
+        project_id: str | None = None,
+        operation_id: str | None = None,
+        revision_id: str | None = None,
+        review_id: str | None = None,
+    ) -> None:
+        self.root = root
+        self.profile = profile
+        self.purpose = purpose
+        self.project_id = project_id
+        self.operation_id = operation_id
+        self.revision_id = revision_id
+        self.review_id = review_id
+        self.call_id = str(uuid.uuid4())
+
+    def before_attempt(self, attempt_no: int, payload: dict) -> str:
+        max_tokens = int(payload.get("max_tokens") or 0)
+        return telemetry.reserve_attempt(
+            self.root,
+            self.profile,
+            call_id=self.call_id,
+            attempt_no=attempt_no,
+            purpose=self.purpose,
+            prompt_token_bound=_estimate_prompt_tokens(payload),
+            completion_token_bound=max_tokens,
+            project_id=self.project_id,
+            operation_id=self.operation_id,
+            revision_id=self.revision_id,
+            review_id=self.review_id,
+        )
+
+    def after_attempt(
+        self,
+        attempt_id: str | None,
+        *,
+        status: int,
+        usage: dict | None,
+        reported_model: str | None,
+        outcome: str,
+    ) -> None:
+        if not attempt_id:
+            return
+        if outcome == "rejected":
+            telemetry.release_attempt(self.root, attempt_id)
+        elif usage is not None:
+            telemetry.complete_attempt(self.root, attempt_id, usage, reported_model=reported_model)
+        else:
+            telemetry.mark_attempt_unknown(self.root, attempt_id)
+
+
+async def _call_metered_chat(
+    root: Path,
+    profile: profile_store.ResolvedProfile,
+    messages: list[dict],
+    *,
+    purpose: str,
+    max_tokens: int,
+    json_schema: dict | None = None,
+    on_delta=None,
+    reasoning_limit: int | None = None,
+    project_id: str | None = None,
+    operation_id: str | None = None,
+    revision_id: str | None = None,
+    review_id: str | None = None,
+) -> dict:
+    observer = _MeteredObserver(
+        root,
+        profile,
+        purpose=purpose,
+        project_id=project_id,
+        operation_id=operation_id,
+        revision_id=revision_id,
+        review_id=review_id,
+    )
+    kwargs: dict[str, Any] = {"max_tokens": max_tokens}
+    if json_schema is not None:
+        kwargs["json_schema"] = json_schema
+    if on_delta is not None:
+        kwargs["on_delta"] = on_delta
+    if reasoning_limit is not None:
+        kwargs["reasoning_limit"] = reasoning_limit
+    sig = inspect.signature(chat_completion)
+    accepts_observer = (
+        "attempt_observer" in sig.parameters
+        or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+    )
+    if accepts_observer:
+        kwargs["attempt_observer"] = observer
+        return await chat_completion(profile.settings, messages, **kwargs)
+    # Fallback wrapper for tests that monkeypatch chat_completion without **kwargs
+    attempt_id = observer.before_attempt(1, {"messages": messages, "max_tokens": max_tokens})
+    try:
+        response = await chat_completion(profile.settings, messages, **kwargs)
+    except Exception:
+        observer.after_attempt(attempt_id, status=0, usage=None, reported_model=None, outcome="unknown")
+        raise
+    usage = response.get("usage") if isinstance(response, dict) else None
+    reported_model = response.get("reported_model") if isinstance(response, dict) else None
+    observer.after_attempt(
+        attempt_id,
+        status=200,
+        usage=usage,
+        reported_model=reported_model,
+        outcome="reported" if usage is not None else "unknown",
+    )
+    return response
+
+
+def _operation_public(row, root: Path | None = None) -> dict[str, Any]:
+    result = json_load(row["result_json"])
+    error_code = result.get("error_code") if isinstance(result, dict) else None
+    payload: dict[str, Any] = {
         "id": row["id"],
         "kind": row["kind"],
         "alternative_id": row["alternative_id"],
         "status": row["status"],
         "stage": row["stage"],
         "error": row["error"],
+        "error_code": error_code,
         "model": row["model"],
         "provider_url": row["provider_url"],
-        "result": json_load(row["result_json"]),
+        "result": result,
         "has_partial": bool(row["partial_output"]),
         "progress": live.snapshot(row["id"]) if row["status"] == "running" else None,
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
     }
+    if root is not None:
+        usage = telemetry.summarize_usage(root, operation_id=row["id"])["total"]
+        payload["usage"] = usage if usage["attempts"] > 0 else None
+    return payload
 
 
 def _set_operation_stage(root: Path, operation_id: str, stage: str | None) -> None:
@@ -419,8 +576,15 @@ def _create_operation(
     return operation_id, False
 
 
-def _launch(app: FastAPI, operation_id: str) -> None:
-    task = asyncio.create_task(_run_operation(app, operation_id))
+def _launch(app: FastAPI, operation_id: str, *, runner=None, serialize: bool = False) -> None:
+    async def run() -> None:
+        if serialize:
+            async with app.state.generation_lock:
+                await runner(app, operation_id)
+        else:
+            await (runner or _run_operation)(app, operation_id)
+
+    task = asyncio.create_task(run())
     app.state.tasks.add(task)
     app.state.operation_tasks[operation_id] = task
 
@@ -443,17 +607,19 @@ async def _run_operation(app: FastAPI, operation_id: str) -> None:
                 if not operation or operation["status"] != "queued":
                     return
                 stamp = _now_stamp()
-                config = provider_settings(root)
+                request_data = json_load(operation["request_json"])
+                kind = operation["kind"]
+                project_id = operation["project_id"]
+                alternative_id = operation["alternative_id"]
+                role = "auxiliary" if kind == "directions" else "main"
+                resolved = profile_store.resolve_role(root, role)
+                config = resolved.settings
                 model = config.model
                 provider_url = config.provider_url
                 db.execute(
                     "UPDATE operations SET status='running',stage='generating',model=?,provider_url=?,updated_at=? WHERE id=?",
                     (model, provider_url, stamp, operation_id),
                 )
-                request_data = json_load(operation["request_json"])
-                kind = operation["kind"]
-                project_id = operation["project_id"]
-                alternative_id = operation["alternative_id"]
 
             if not config.ready:
                 raise ProviderError(
@@ -461,7 +627,9 @@ async def _run_operation(app: FastAPI, operation_id: str) -> None:
                 )
 
             if kind == "directions":
-                result, model_name = await _generate_directions(root, config, request_data, operation_id)
+                result, model_name = await _generate_directions(
+                    root, config, request_data, operation_id, resolved_profile=resolved
+                )
                 with connect(root, immediate=True) as db:
                     db.execute(
                         """
@@ -500,8 +668,9 @@ async def _run_operation(app: FastAPI, operation_id: str) -> None:
                     direction,
                     instruction,
                     mode="prototype",
-                    assets=request_data.get("_assets") or asset_snapshot(root, project_id),
+                    assets=request_data["_assets"] if "_assets" in request_data else asset_snapshot(root, project_id),
                     operation_id=operation_id,
+                    resolved_profile=resolved,
                 )
                 _set_operation_stage(root, operation_id, "saving")
                 revision_id = _publish_revision(
@@ -572,8 +741,9 @@ async def _run_operation(app: FastAPI, operation_id: str) -> None:
                     prior_instructions=prior_instructions,
                     view_images=view_images,
                     view_error=view_error,
-                    assets=request_data.get("_assets") or asset_snapshot(root, project_id),
+                    assets=request_data["_assets"] if "_assets" in request_data else _refinement_assets(root, parent),
                     operation_id=operation_id,
+                    resolved_profile=resolved,
                 )
                 _set_operation_stage(root, operation_id, "saving")
                 revision_id = _publish_revision(
@@ -596,7 +766,7 @@ async def _run_operation(app: FastAPI, operation_id: str) -> None:
                 return
             if kind == "skill":
                 skill_id, model_name = await _generate_skill(
-                    root, config, operation_id, request_data
+                    root, config, operation_id, request_data, resolved_profile=resolved
                 )
                 with connect(root, immediate=True) as db:
                     db.execute(
@@ -611,6 +781,35 @@ async def _run_operation(app: FastAPI, operation_id: str) -> None:
             raise RuntimeError("Unknown operation type.")
     except asyncio.CancelledError:
         raise
+    except telemetry.BudgetExceededError as exc:
+        with connect(root, immediate=True) as db:
+            row = db.execute(
+                "SELECT alternative_id, status FROM operations WHERE id = ?", (operation_id,)
+            ).fetchone()
+            if row and row["status"] in {"queued", "running"}:
+                db.execute(
+                    "UPDATE operations SET status = 'failed', stage=NULL, error = ?, result_json = ?, updated_at = ? WHERE id = ?",
+                    (
+                        exc.detail[:600],
+                        json_dump({
+                            "error_code": exc.code,
+                            "scope": exc.scope,
+                            "limit_usd_micros": exc.limit_usd_micros,
+                            "available_usd_micros": exc.available_usd_micros,
+                        }),
+                        _now_stamp(),
+                        operation_id,
+                    ),
+                )
+                if row["alternative_id"]:
+                    has_revisions = db.execute(
+                        "SELECT 1 FROM revisions WHERE alternative_id = ? LIMIT 1",
+                        (row["alternative_id"],),
+                    ).fetchone()
+                    db.execute(
+                        "UPDATE alternatives SET status = ? WHERE id = ?",
+                        ("ready" if has_revisions else "failed", row["alternative_id"]),
+                    )
     except Exception as exc:
         message = str(exc) if isinstance(exc, (ProviderError, ValueError)) else "The operation failed unexpectedly."
         with connect(root, immediate=True) as db:
@@ -665,6 +864,10 @@ def _publish_revision(
     revision_id = str(uuid.uuid4())
     stamp = _now_stamp()
     with connect(root, immediate=True) as db:
+        if not db.execute(
+            "SELECT 1 FROM operations WHERE id=? AND status='running'", (operation_id,),
+        ).fetchone():
+            raise RuntimeError("This operation is no longer running.")
         if parent_revision_id is None:
             existing = db.execute(
                 "SELECT 1 FROM revisions WHERE alternative_id=? AND parent_revision_id IS NULL LIMIT 1",
@@ -715,10 +918,13 @@ def _publish_revision(
         )
         db.execute("UPDATE projects SET updated_at = ? WHERE id = ?", (stamp, project_id))
         db.execute("UPDATE revisions SET suggestions_status = 'pending' WHERE id = ?", (revision_id,))
+        telemetry.bind_operation_attempts_to_revision(db, operation_id, revision_id)
     return revision_id
 
 
-async def _generate_suggestions(root: Path, config, revision: dict) -> list[dict[str, str]]:
+async def _generate_suggestions(
+    root: Path, config, revision: dict, *, resolved_profile: profile_store.ResolvedProfile | None = None
+) -> list[dict[str, str]]:
     project = _get_project(root, revision["project_id"])
     if not project:
         raise RuntimeError("The saved project could not be found.")
@@ -775,9 +981,14 @@ async def _generate_suggestions(root: Path, config, revision: dict) -> list[dict
         "that a designer-developer can execute cleanly without asking questions. Do not ask for external resources "
         "or invented media. Do not repeat earlier instructions."
     )
-    response = await chat_completion(
-        config,
+    resolved = resolved_profile or profile_store.ResolvedProfile(config, None, None, "auxiliary", None, None)
+    response = await _call_metered_chat(
+        root,
+        resolved,
         [{"role": "system", "content": prompt}, {"role": "user", "content": user_text}],
+        purpose="suggestions",
+        project_id=revision["project_id"],
+        revision_id=revision["id"],
         max_tokens=min(config.code_max_tokens, 16000),
         json_schema=SUGGESTIONS_FORMAT,
         on_delta=lambda _text, reasoning=False: None,
@@ -810,15 +1021,18 @@ async def _run_suggestions(app: FastAPI, revision_id: str) -> None:
     root: Path = app.state.data_dir
     suggestions, error = None, None
     try:
-        config = provider_settings(root)
+        resolved = profile_store.resolve_role(root, "auxiliary")
+        config = resolved.settings
         revision = _get_revision(root, revision_id)
         if not revision:
             return
         if not config.ready:
             raise ProviderError("No provider is configured.")
-        suggestions = await _generate_suggestions(root, config, revision)
+        suggestions = await _generate_suggestions(root, config, revision, resolved_profile=resolved)
     except asyncio.CancelledError:
         raise
+    except telemetry.BudgetExceededError as exc:
+        error = exc.detail[:600]
     except Exception as exc:
         error = (str(exc) if isinstance(exc, (ProviderError, ValueError)) else "The suggestions failed unexpectedly.")[:600]
     with connect(root, immediate=True) as db:
@@ -856,7 +1070,15 @@ def _after_publish(app: FastAPI, revision_id: str, *, copy_suggestions_from: str
         _copy_suggestions(app.state.data_dir, copy_suggestions_from, revision_id)
         return
 
-    _launch_suggestions(app, revision_id)
+    config = provider_settings(app.state.data_dir)
+    if config.auto_suggestions:
+        _launch_suggestions(app, revision_id)
+    else:
+        with connect(app.state.data_dir, immediate=True) as db:
+            db.execute(
+                "UPDATE revisions SET suggestions_status = 'disabled', suggestions_error = NULL WHERE id = ?",
+                (revision_id,),
+            )
     launch_after_publish(app, revision_id)
 
 
@@ -967,7 +1189,14 @@ def _project_direction_history(root: Path, project_id: str, limit: int = 9) -> s
     return "; ".join(prior)
 
 
-async def _generate_directions(root: Path, config, request_data: dict, operation_id: str) -> tuple[dict, str]:
+async def _generate_directions(
+    root: Path,
+    config,
+    request_data: dict,
+    operation_id: str,
+    *,
+    resolved_profile: profile_store.ResolvedProfile | None = None,
+) -> tuple[dict, str]:
     project = _get_project(root, request_data["project_id"])
     if not project:
         raise RuntimeError("The saved project could not be found.")
@@ -1012,7 +1241,8 @@ async def _generate_directions(root: Path, config, request_data: dict, operation
     prompt = (
         "You are the creative director for exactly one project. Treat this brief as one of one: nothing you "
         "made for other projects applies here, and you have no fixed house style.\n"
-        "Before you write anything, reason deeply and adaptively about this specific situation. What world is "
+        "Think sharply and adaptively about this specific situation before writing, then move promptly into "
+        "the JSON. What world is "
         "this from? Who is it for, and what do they genuinely find extraordinary? What are the genre's craft "
         "traditions, materials, spatial logic, rhythm, and vocabulary — and what cliches would make it look "
         "generic? Meet the user where they are: if the user already expressed a clear visual sensibility or "
@@ -1057,12 +1287,17 @@ async def _generate_directions(root: Path, config, request_data: dict, operation
         "display and body)."
     )
     live.start(operation_id, "generating", min(config.code_max_tokens, 32000))
-    response = await chat_completion(
-        config,
+    resolved = resolved_profile or profile_store.ResolvedProfile(config, None, None, "auxiliary", None, None)
+    response = await _call_metered_chat(
+        root,
+        resolved,
         [
             {"role": "system", "content": prompt},
             {"role": "user", "content": user_content},
         ],
+        purpose="directions",
+        project_id=request_data["project_id"],
+        operation_id=operation_id,
         max_tokens=min(config.code_max_tokens, 32000),
         json_schema=DIRECTIONS_FORMAT,
         on_delta=live.recorder(operation_id),
@@ -1110,7 +1345,14 @@ def _skill_secret_markers(root: Path, config) -> list[str]:
     return skill_tools.secret_markers(config.api_key, config.provider_url, root)
 
 
-async def _generate_skill(root: Path, config, operation_id: str, request_data: dict) -> tuple[str, str]:
+async def _generate_skill(
+    root: Path,
+    config,
+    operation_id: str,
+    request_data: dict,
+    *,
+    resolved_profile: profile_store.ResolvedProfile | None = None,
+) -> tuple[str, str]:
     revision = _get_revision(root, request_data["revision_id"])
     project = _get_project(root, revision["project_id"]) if revision else None
     if not revision or not project:
@@ -1163,9 +1405,15 @@ async def _generate_skill(root: Path, config, operation_id: str, request_data: d
     )
     skill_tokens = min(config.code_max_tokens, 32000)
     live.start(operation_id, "generating", skill_tokens)
-    response = await chat_completion(
-        config,
+    resolved = resolved_profile or profile_store.ResolvedProfile(config, None, None, "main", None, None)
+    response = await _call_metered_chat(
+        root,
+        resolved,
         [{"role": "system", "content": prompt}, {"role": "user", "content": user_text}],
+        purpose="skill",
+        project_id=project["id"],
+        operation_id=operation_id,
+        revision_id=revision["id"],
         max_tokens=skill_tokens,
         json_schema=skill_tools.SKILL_FORMAT,
         on_delta=live.recorder(operation_id),
@@ -1339,6 +1587,7 @@ async def _generate_artifact(
     view_error: str | None = None,
     assets: list[dict[str, Any]] | None = None,
     operation_id: str,
+    resolved_profile: profile_store.ResolvedProfile | None = None,
 ) -> tuple[dict[str, Any], str]:
     assets = assets or []
     allowed_asset_ids = {item["id"] for item in assets}
@@ -1465,8 +1714,16 @@ async def _generate_artifact(
     messages.append({"role": "user", "content": user_content})
     _set_operation_stage(root, operation_id, "generating")
     live.start(operation_id, "generating", config.code_max_tokens)
-    response = await chat_completion(
-        config, messages, max_tokens=config.code_max_tokens, json_schema=ARTIFACT_FORMAT,
+    resolved = resolved_profile or profile_store.ResolvedProfile(config, None, None, "main", None, None)
+    response = await _call_metered_chat(
+        root,
+        resolved,
+        messages,
+        purpose=mode,
+        project_id=project["id"],
+        operation_id=operation_id,
+        max_tokens=config.code_max_tokens,
+        json_schema=ARTIFACT_FORMAT,
         on_delta=live.recorder(operation_id),
     )
     original_content = response["content"]
@@ -1528,8 +1785,15 @@ async def _generate_artifact(
             {"role": "user", "content": repair_prompt},
         ]
         live.start(operation_id, "repairing", config.code_max_tokens)
-        response = await chat_completion(
-            config, repair_messages, max_tokens=config.code_max_tokens, json_schema=ARTIFACT_FORMAT,
+        response = await _call_metered_chat(
+            root,
+            resolved,
+            repair_messages,
+            purpose="repair",
+            project_id=project["id"],
+            operation_id=operation_id,
+            max_tokens=config.code_max_tokens,
+            json_schema=ARTIFACT_FORMAT,
             on_delta=live.recorder(operation_id),
         )
         try:
@@ -1902,6 +2166,21 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
     from .theme import register_routes as register_theme_routes
 
     register_theme_routes(app)
+    from .assets import register_lifecycle_routes as register_asset_routes
+    from .archive import register_routes as register_archive_routes
+    from .diffing import register_routes as register_diff_routes
+    from .profiles import register_routes as register_profile_routes
+    from .revisions import register_routes as register_revision_routes
+    from .snapshots import register_routes as register_snapshot_routes
+    from .telemetry import register_routes as register_telemetry_routes
+
+    register_asset_routes(app)
+    register_diff_routes(app)
+    register_profile_routes(app)
+    register_telemetry_routes(app)
+    register_snapshot_routes(app)
+    register_archive_routes(app)
+    register_revision_routes(app)
 
     @app.exception_handler(RequestValidationError)
     async def safe_validation_error(request: Request, exc: RequestValidationError):
@@ -1927,8 +2206,8 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
     @app.middleware("http")
     async def protect_workbench(request: Request, call_next):
         if request.url.path.startswith("/api/") and request.method in {"POST", "PUT", "PATCH", "DELETE"}:
-            origin = request.headers.get("origin", "")
-            if origin == "null" or not _same_origin(origin, request):
+            origins = request.headers.getlist("origin")
+            if len(origins) != 1 or not _same_origin(origins[0], request):
                 return JSONResponse(
                     {"detail": "This request must come from the Possibility Studio page on this origin."},
                     status_code=403,
@@ -1938,8 +2217,10 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
         return response
 
     @app.get("/", include_in_schema=False)
+    @app.get("/studies/{project_id}", include_in_schema=False)
+    @app.get("/studies/{project_id}/v/{revision_id}", include_in_schema=False)
     async def home():
-        return FileResponse(STATIC_DIR / "index.html")
+        return FileResponse(STATIC_DIR / "index.html", headers={"Cache-Control": "no-store"})
 
     @app.get("/api/health")
     async def health(request: Request):
@@ -1953,6 +2234,7 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
     async def get_settings(request: Request):
         root = request.app.state.data_dir
         config = provider_settings(root)
+        resolved_main = profile_store.resolve_role(root, "main")
         with connect(root) as db:
             stored = {row["key"]: row["value"] for row in db.execute("SELECT key,value FROM settings")}
         env_url = stored.get("provider_url", os.environ.get("STUDIO_PROVIDER_URL", "")).strip()
@@ -1968,8 +2250,11 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
             "review_model": config.review_model,
             "review_enabled": config.review_enabled,
             "auto_improve": config.auto_improve,
+            "auto_suggestions": config.auto_suggestions,
+            "active_profile_name": resolved_main.profile_name,
+            "active_profile_id": resolved_main.profile_id,
             "key_configured": bool(config.api_key),
-            "ready": config.ready,
+            "ready": resolved_main.settings.ready or config.ready,
             "presets": PROVIDER_PRESETS,
             "configuration_error": (
                 "Use a direct HTTP(S) chat-completions URL without credentials or query parameters."
@@ -1986,8 +2271,7 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
             allowed.add(config.provider_url)
         if url not in allowed:
             raise HTTPException(422, "Save this URL in Settings to list its models.")
-        saved_host = urlsplit(config.provider_url).hostname if config.provider_url else None
-        key = config.api_key if saved_host and urlsplit(url).hostname == saved_host else ""
+        key = _reuse_probe_key(config, url)
         try:
             models = await list_models(url, key)
         except (httpx.HTTPError, KeyError, TypeError, ValueError):
@@ -1996,17 +2280,30 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
 
     @app.post("/api/provider-models")
     async def post_provider_models(body: ProviderModelsInput, request: Request):
-        config = provider_settings(request.app.state.data_dir)
-        normalized = normalize_provider_url(body.provider_url)
-        try:
-            validate_settings(normalized, "probe-model", body.api_key, False)
-        except ValueError as exc:
-            raise HTTPException(422, str(exc)) from exc
-        if body.api_key:
-            key = body.api_key
+        root = request.app.state.data_dir
+        config = provider_settings(root)
+        if body.profile_id:
+            if body.provider_url.strip() or body.api_key:
+                raise HTTPException(422, "Do not combine profile_id with explicit provider credentials.")
+            with connect(root) as db:
+                prow = db.execute(
+                    "SELECT provider_url, api_key FROM provider_profiles WHERE id=?",
+                    (body.profile_id,),
+                ).fetchone()
+            if not prow:
+                raise HTTPException(404, "Provider profile not found.")
+            normalized = normalize_provider_url(prow["provider_url"])
+            key = prow["api_key"]
         else:
-            saved_host = urlsplit(config.provider_url).hostname if config.provider_url else None
-            key = config.api_key if saved_host and urlsplit(normalized).hostname == saved_host else ""
+            normalized = normalize_provider_url(body.provider_url)
+            try:
+                validate_settings(normalized, "probe-model", body.api_key, False)
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            if body.api_key:
+                key = body.api_key
+            else:
+                key = _reuse_probe_key(config, normalized)
         try:
             models = await list_models(normalized, key, force_refresh=body.refresh)
         except httpx.HTTPStatusError as exc:
@@ -2023,28 +2320,55 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
 
     @app.post("/api/settings/test")
     async def test_settings(body: TestSettingsInput, request: Request):
-        config = provider_settings(request.app.state.data_dir)
-        normalized = normalize_provider_url(body.provider_url)
-        try:
-            validate_settings(normalized, body.model, body.api_key, False)
-        except ValueError as exc:
-            raise HTTPException(422, str(exc)) from exc
-        if body.clear_api_key:
-            key = ""
-        elif body.api_key:
-            key = body.api_key
+        root = request.app.state.data_dir
+        config = provider_settings(root)
+        if body.profile_id:
+            if body.provider_url.strip() or body.model.strip() or body.api_key or body.clear_api_key:
+                raise HTTPException(422, "Do not combine profile_id with explicit provider credentials.")
+            with connect(root) as db:
+                prow = db.execute("SELECT * FROM provider_profiles WHERE id=?", (body.profile_id,)).fetchone()
+            if not prow:
+                raise HTTPException(404, "Provider profile not found.")
+            normalized = normalize_provider_url(prow["provider_url"])
+            probe = ProviderSettings(
+                provider_url=normalized,
+                model=prow["model"],
+                api_key=prow["api_key"],
+                vision_supported=bool(prow["vision_supported"]),
+                request_timeout=min(int(prow["request_timeout"]), 25),
+            )
         else:
-            saved_host = urlsplit(config.provider_url).hostname if config.provider_url else None
-            key = config.api_key if saved_host and urlsplit(normalized).hostname == saved_host else ""
-        probe = ProviderSettings(
-            provider_url=normalized,
-            model=body.model.strip(),
-            api_key=key,
-            vision_supported=False,
-            request_timeout=min(body.request_timeout, 25),
-        )
+            normalized = normalize_provider_url(body.provider_url)
+            try:
+                validate_settings(normalized, body.model, body.api_key, False)
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            if body.clear_api_key:
+                key = ""
+            elif body.api_key:
+                key = body.api_key
+            else:
+                key = _reuse_probe_key(config, normalized)
+            probe = ProviderSettings(
+                provider_url=normalized,
+                model=body.model.strip(),
+                api_key=key,
+                vision_supported=False,
+                request_timeout=min(body.request_timeout, 25),
+            )
         try:
-            result = await test_connection(probe)
+            resolved = profile_store.ResolvedProfile(
+                probe, prow["id"] if body.profile_id else None, prow["name"] if body.profile_id else None,
+                "main", prow["input_usd_micros_per_million"] if body.profile_id else None,
+                prow["output_usd_micros_per_million"] if body.profile_id else None,
+            )
+            observer = _MeteredObserver(root, resolved, purpose="connection_test")
+            if "attempt_observer" in inspect.signature(test_connection).parameters:
+                result = await test_connection(probe, attempt_observer=observer)
+            else:
+                result = await test_connection(probe)
+        except telemetry.BudgetExceededError as exc:
+            return JSONResponse(exc.as_payload(), status_code=409)
         except ProviderError as exc:
             raise HTTPException(502, str(exc)[:400]) from exc
         return {**result, "normalized_url": normalized}
@@ -2240,7 +2564,8 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
                 if not db.execute("SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
                     raise HTTPException(404, "Project not found.")
                 total = db.execute(
-                    "SELECT COALESCE(SUM(size),0) FROM assets WHERE project_id=?", (project_id,)
+                    "SELECT COALESCE(SUM(size),0) FROM assets WHERE project_id=? AND retired_at IS NULL",
+                    (project_id,),
                 ).fetchone()[0]
                 if total + len(data) > MAX_PROJECT_ASSETS_BYTES:
                     raise HTTPException(413, "This project has reached its 50 MB asset limit.")
@@ -2262,7 +2587,13 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
         except Exception:
             target.unlink(missing_ok=True)
             raise
-        return {"id": asset_id, "name": clean_name, "media_type": media_type, "size": len(data)}
+        return {
+            "id": asset_id,
+            "name": clean_name,
+            "media_type": media_type,
+            "size": len(data),
+            "url": f"/api/projects/{project_id}/assets/{asset_id}",
+        }
 
     @app.get("/api/projects")
     async def list_projects(request: Request):
@@ -2328,12 +2659,27 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
                 "SELECT 1 FROM operations WHERE project_id=? AND status IN ('queued','running') LIMIT 1",
                 (project_id,),
             ).fetchone()
-            if active:
+            background = db.execute(
+                """SELECT 1 FROM revisions r WHERE r.project_id=? AND (
+                    r.suggestions_status='pending' OR EXISTS (
+                        SELECT 1 FROM reviews WHERE revision_id=r.id AND status IN ('pending','running')
+                    ) OR EXISTS (
+                        SELECT 1 FROM revision_snapshots WHERE revision_id=r.id AND status='pending'
+                    )
+                ) LIMIT 1""",
+                (project_id,),
+            ).fetchone()
+            if active or background:
                 raise HTTPException(409, "Cancel or wait for active work on this study before deleting it.")
             ref_paths = {project["reference_path"]} if project["reference_path"] else set()
             for r in db.execute("SELECT reference_path FROM revisions WHERE project_id=?", (project_id,)).fetchall():
                 if r["reference_path"]:
                     ref_paths.add(r["reference_path"])
+            for item in db.execute("SELECT request_json FROM operations WHERE project_id=?", (project_id,)):
+                frozen = (json_load(item["request_json"]) or {}).get("_reference") or {}
+                if frozen.get("reference_path"):
+                    ref_paths.add(frozen["reference_path"])
+            dirs_to_remove.append((root / "assets" / project_id).resolve())
             for r in db.execute("SELECT path FROM assets WHERE project_id=?", (project_id,)).fetchall():
                 if r["path"]:
                     ref_paths.add(r["path"])
@@ -2348,6 +2694,8 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
                 dirs_to_remove.append((root / "reviews" / r["id"]).resolve())
             for r in db.execute("SELECT id FROM skills WHERE project_id=?", (project_id,)).fetchall():
                 dirs_to_remove.append((root / "skills" / r["id"]).resolve())
+            for r in db.execute("SELECT id FROM revisions WHERE project_id=?", (project_id,)).fetchall():
+                dirs_to_remove.append((root / "snapshots" / r["id"]).resolve())
             db.execute(
                 "DELETE FROM reviews WHERE revision_id IN (SELECT id FROM revisions WHERE project_id=?)",
                 (project_id,),
@@ -2385,7 +2733,31 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
                 (project_id,),
             ).fetchall()
             revisions = db.execute(
-                "SELECT * FROM revisions WHERE project_id=? ORDER BY created_at DESC",
+                """
+                SELECT r.*, o.kind AS op_kind
+                FROM revisions r
+                LEFT JOIN operations o ON o.id = r.operation_id
+                WHERE r.project_id=?
+                ORDER BY r.created_at DESC
+                """,
+                (project_id,),
+            ).fetchall()
+            review_rows = db.execute(
+                """
+                SELECT revision_id, score, verdict, status
+                FROM reviews
+                WHERE revision_id IN (SELECT id FROM revisions WHERE project_id=?)
+                ORDER BY created_at DESC, id DESC
+                """,
+                (project_id,),
+            ).fetchall()
+            snap_rows = db.execute(
+                """
+                SELECT revision_id
+                FROM revision_snapshots
+                WHERE revision_id IN (SELECT id FROM revisions WHERE project_id=?)
+                  AND preset='card' AND status='ready'
+                """,
                 (project_id,),
             ).fetchall()
             operations = db.execute(
@@ -2404,17 +2776,39 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
                 """,
                 (project_id,),
             ).fetchone()
+        latest_review_by_rev: dict[str, dict] = {}
+        for rv in review_rows:
+            if rv["revision_id"] not in latest_review_by_rev:
+                latest_review_by_rev[rv["revision_id"]] = {
+                    "score": rv["score"],
+                    "verdict": rv["verdict"],
+                    "status": rv["status"],
+                }
+        ready_cards = {row["revision_id"] for row in snap_rows}
+        usage_by_rev_groups = telemetry.summarize_usage(
+            root, project_id=project_id, group_by="revision"
+        )["groups"]
+        usage_by_rev = {
+            g["key"]: g["usage"] for g in usage_by_rev_groups if g["key"] and g["usage"]["attempts"] > 0
+        }
         by_alternative: dict[str, list[dict]] = {}
         for revision in revisions:
+            rev_id = revision["id"]
             by_alternative.setdefault(revision["alternative_id"], []).append(
                 {
-                    "id": revision["id"],
+                    "id": rev_id,
                     "parent_revision_id": revision["parent_revision_id"],
                     "instruction": revision["instruction"],
+                    "kind": revision["op_kind"] or ("prototype" if revision["parent_revision_id"] is None else "refine"),
                     "model": revision["model"],
                     "provider_url": revision["provider_url"],
                     "reference_type": revision["reference_type"],
                     "reference_sha256": revision["reference_sha256"],
+                    "review_summary": latest_review_by_rev.get(rev_id),
+                    "card_snapshot_url": (
+                        f"/api/revisions/{rev_id}/snapshots/card/image" if rev_id in ready_cards else None
+                    ),
+                    "usage": usage_by_rev.get(rev_id),
                     "created_at": revision["created_at"],
                     "operation_id": revision["operation_id"],
                 }
@@ -2424,12 +2818,13 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
         project["reference_url"] = (
             "/api/projects/" + project_id + "/reference" if project_row["reference_path"] else None
         )
-        project["assets"] = public_assets(asset_snapshot(root, project_id))
+        project["assets"] = public_assets(asset_snapshot(root, project_id), project_id=project_id)
         project["alternatives"] = [
             {
                 "id": row["id"],
                 "direction": json_load(row["direction_json"]),
                 "status": row["status"],
+                "origin": json_load(row["origin_json"]),
                 "created_at": row["created_at"],
                 "revisions": by_alternative.get(row["id"], []),
             }
@@ -2602,20 +2997,36 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
                 """,
                 (alternative_id,),
             ).fetchone()
-            if not previous:
-                raise HTTPException(409, "There is no saved prototype attempt to retry.")
-            frozen_request = json_load(previous["request_json"])
-            request_data = dict(frozen_request)
-            request_data["_retry_of"] = previous["id"]
-            request_data["_reference"] = request_data.get(
-                "_reference", _reference_snapshot(dict(alternative))
+            origin = json_load(alternative["origin_json"])
+            is_unbuilt_initial = (
+                previous is None
+                and (
+                    alternative["status"] == "pending"
+                    or (isinstance(origin, dict) and origin.get("kind") == "remix")
+                )
             )
+            if not previous and not is_unbuilt_initial:
+                raise HTTPException(409, "There is no saved prototype attempt to retry.")
+            if previous:
+                frozen_request = json_load(previous["request_json"])
+                request_data = dict(frozen_request)
+                request_data["_retry_of"] = previous["id"]
+                request_data["_reference"] = request_data.get(
+                    "_reference", _reference_snapshot(dict(alternative))
+                )
+            else:
+                direction_obj = json_load(alternative["direction_json"]) or {}
+                request_data = {
+                    "direction_id": direction_obj.get("id", "remix"),
+                    "additional_instruction": "",
+                    "_reference": _reference_snapshot(dict(alternative)),
+                }
             if "_assets" not in request_data:
                 request_data["_assets"] = [
                     dict(row)
                     for row in db.execute(
                         "SELECT id,project_id,name,media_type,size,path,sha256 FROM assets "
-                        "WHERE project_id=? ORDER BY created_at,id",
+                        "WHERE project_id=? AND retired_at IS NULL ORDER BY created_at,id",
                         (alternative["project_id"],),
                     ).fetchall()
                 ]
@@ -2634,7 +3045,7 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
                 if prior["fingerprint"] != fingerprint:
                     raise HTTPException(409, "This Idempotency-Key was already used for a different request.")
                 return {"operation_id": prior["id"], "status": "existing"}
-            if previous["status"] not in {"failed", "interrupted"}:
+            if previous and previous["status"] not in {"failed", "interrupted"}:
                 raise HTTPException(409, "Wait for the current attempt to finish before retrying.")
             active = db.execute(
                 """
@@ -2661,6 +3072,8 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
                 kind="prototype",
                 request_data=request_data,
             )
+            if not duplicate:
+                db.execute("UPDATE alternatives SET status='generating' WHERE id=?", (alternative_id,))
             db.execute(
                 "UPDATE alternatives SET status='generating' WHERE id=?", (alternative_id,)
             )
@@ -2689,7 +3102,7 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
             "targets": [item.model_dump() for item in body.targets],
             "_reference": _reference_snapshot(revision),
             "screenshot": body.screenshot,
-            "_assets": asset_snapshot(root, revision["project_id"]),
+            "_assets": _refinement_assets(root, revision),
         }
         fingerprint = _fingerprint(revision["project_id"], "refine", request_data)
         with connect(root, immediate=True) as db:
@@ -2842,11 +3255,12 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
 
     @app.get("/api/operations/{operation_id}")
     async def get_operation(operation_id: str, request: Request):
-        with connect(request.app.state.data_dir) as db:
+        root = request.app.state.data_dir
+        with connect(root) as db:
             row = db.execute("SELECT * FROM operations WHERE id=?", (operation_id,)).fetchone()
         if not row:
             raise HTTPException(404, "Operation not found.")
-        return _operation_public(row)
+        return _operation_public(row, root)
 
     @app.post("/api/operations/{operation_id}/cancel")
     async def cancel_operation(operation_id: str, request: Request):
@@ -2911,14 +3325,21 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
 
     @app.get("/api/revisions/{revision_id}")
     async def get_revision(revision_id: str, request: Request):
-        revision = _get_revision(request.app.state.data_dir, revision_id)
+        root = request.app.state.data_dir
+        revision = _get_revision(root, revision_id)
         if not revision:
             raise HTTPException(404, "Revision not found.")
+        with connect(root) as db:
+            op_row = db.execute(
+                "SELECT kind FROM operations WHERE id=?", (revision["operation_id"],)
+            ).fetchone()
+        rev_usage = telemetry.summarize_usage(root, revision_id=revision_id)["total"]
         return {
             "id": revision["id"],
             "project_id": revision["project_id"],
             "alternative_id": revision["alternative_id"],
             "parent_revision_id": revision["parent_revision_id"],
+            "kind": op_row["kind"] if op_row else ("prototype" if revision["parent_revision_id"] is None else "refine"),
             "source_html": revision["source_html"],
             "instruction": revision["instruction"],
             "model": revision["model"],
@@ -2932,13 +3353,14 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
                 if revision["reference_path"]
                 else None
             ),
-            "assets": public_assets(json_load(revision["assets_json"]) or []),
+            "assets": public_assets(json_load(revision["assets_json"]) or [], project_id=revision["project_id"]),
             "requirements": json_load(revision["requirements_json"]) or [],
             "assumptions": json_load(revision["assumptions_json"]) or [],
             "checks": json_load(revision["checks_json"]) or {},
             "suggestions": json_load(revision["suggestions_json"]) or [],
             "suggestions_status": revision["suggestions_status"],
             "suggestions_error": revision["suggestions_error"],
+            "usage": rev_usage if rev_usage["attempts"] > 0 else None,
             "created_at": revision["created_at"],
             "preview_url": "/api/revisions/" + revision_id + "/preview",
             "export_url": "/api/revisions/" + revision_id + "/export",
@@ -3179,26 +3601,42 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
     @app.post("/api/enhance")
     async def enhance(body: EnhanceInput, request: Request):
         root = request.app.state.data_dir
-        config = provider_settings(root)
+        resolved = profile_store.resolve_role(root, "auxiliary")
+        config = resolved.settings
         if not config.ready:
             raise HTTPException(409, "No provider is configured. Open Provider settings, choose a provider and model, then try again.")
         text = body.text.strip()
         if not text:
             raise HTTPException(422, "Add some text to enhance.")
         context = ""
+        project_id = body.project_id
+        revision_id = None
         if body.mode == "edit" and body.revision_id:
             revision = _get_revision(root, body.revision_id)
             if not revision:
                 raise HTTPException(404, "That version was not found.")
+            if project_id and project_id != revision["project_id"]:
+                raise HTTPException(422, "project_id does not match the selected revision.")
+            project_id = revision["project_id"]
+            revision_id = revision["id"]
             direction = json_load(_alternative_direction(root, revision["alternative_id"])) or {}
             project = _get_project(root, revision["project_id"]) or {}
             instructions = [item["instruction"] for item in _revision_lineage(root, revision)]
             context = enhance_tools.grounding(
                 direction, revision["source_html"], instructions, brief=str(project.get("brief", ""))
             )
+        elif project_id and not _get_project(root, project_id):
+            raise HTTPException(404, "Project not found.")
         messages = enhance_tools.build_messages(body.mode, body.level, text, context)
+        observer = _MeteredObserver(
+            root,
+            resolved,
+            purpose="enhance",
+            project_id=project_id,
+            revision_id=revision_id,
+        )
         return StreamingResponse(
-            enhance_tools.stream(config, messages),
+            enhance_tools.stream(config, messages, attempt_observer=observer),
             media_type="application/x-ndjson",
             headers={"Cache-Control": "no-store"},
         )

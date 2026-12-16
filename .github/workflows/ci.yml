@@ -30,20 +30,26 @@ jobs:
         run: ruff check studio tests
 
       - name: Check frontend JavaScript syntax
-        run: node --check studio/static/app.js studio/static/board.js studio/static/picker.js studio/static/theme.js
+        run: |
+          for f in studio/static/*.js; do
+            node --check "$f"
+          done
 
       - name: Verify DOM ID integrity
         run: |
           python -c '
           import collections, pathlib, re
           html = pathlib.Path("studio/static/index.html").read_text()
-          js = pathlib.Path("studio/static/app.js").read_text()
           ids = re.findall(r"\bid=\"([^\"]+)\"", html)
           dupes = {k: v for k, v in collections.Counter(ids).items() if v > 1}
           assert not dupes, f"Duplicate IDs in index.html: {dupes}"
-          missing = sorted(set(re.findall(r"\$\(\s*\"#([a-zA-Z0-9_-]+)\"\s*\)", js)) - set(ids))
+          referenced = set()
+          for path in sorted(pathlib.Path("studio/static").glob("*.js")):
+              js = path.read_text()
+              referenced.update(re.findall(r"\$\(\s*\"#([a-zA-Z0-9_-]+)\"\s*\)", js))
+          missing = sorted(referenced - set(ids))
           assert not missing, f"Missing IDs in index.html: {missing}"
-          print("DOM ID integrity OK")
+          print("DOM ID integrity OK across all static JS modules")
           '
 
       - name: Run offline pytest suite

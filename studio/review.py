@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import dataclasses
 import hashlib
 import json
 import re
@@ -15,6 +14,8 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from . import app as core
+from . import profiles as profile_store
+from . import telemetry
 from .provider import ProviderError, settings as provider_settings
 from .store import connect, json_dump, json_load, now
 
@@ -508,7 +509,7 @@ def _queue_refine(app: FastAPI, revision: dict, instruction: str, key: str, revi
         "targets": [],
         "_reference": core._reference_snapshot(revision),
         "screenshot": True,
-        "_assets": core.asset_snapshot(root, revision["project_id"]),
+        "_assets": core._refinement_assets(root, revision),
         "_improve_from_review": review_id,
     }
     fingerprint = core._fingerprint(revision["project_id"], "refine", request_data)
@@ -569,11 +570,13 @@ async def _run_review(app: FastAPI, review_id: str, auto: bool) -> None:
         revision = core._get_revision(root, row["revision_id"]) if row else None
         if not revision:
             return
-        config = provider_settings(root)
-        _set_review(root, review_id, status="running", model=config.review_model or config.model)
-        if not (config.vision_supported or config.review_model):
+        resolved = profile_store.resolve_role(root, "review")
+        legacy_config = provider_settings(root)
+        review_config = resolved.settings
+        _set_review(root, review_id, status="running", model=review_config.model)
+        if not (review_config.vision_supported or (resolved.profile_id is None and legacy_config.review_model)):
             raise ValueError(VISION_ERROR)
-        if not config.ready:
+        if not review_config.ready:
             raise ProviderError("No provider is configured.")
         project = core._get_project(root, revision["project_id"])
         if not project:
@@ -595,11 +598,15 @@ async def _run_review(app: FastAPI, review_id: str, auto: bool) -> None:
             reference=core._reference_data(root, project),
             shots=[(shot["label"], (out_dir / shot["file"]).read_bytes()) for shot in shots],
         )
-        review_config = dataclasses.replace(config, model=config.review_model) if config.review_model else config
-        response = await core.chat_completion(
-            review_config,
+        response = await core._call_metered_chat(
+            root,
+            resolved,
             messages,
-            max_tokens=min(config.code_max_tokens, 16000),
+            purpose="review",
+            project_id=revision["project_id"],
+            revision_id=revision["id"],
+            review_id=review_id,
+            max_tokens=min(review_config.code_max_tokens, 16000),
             json_schema=REVIEW_FORMAT,
             on_delta=lambda _text, reasoning=False: None,
         )
@@ -613,7 +620,7 @@ async def _run_review(app: FastAPI, review_id: str, auto: bool) -> None:
             result.get("superseded_ids"),
         )
         improve_id = None
-        if auto and config.auto_improve and result["verdict"] in ("improve", "broken") \
+        if auto and legacy_config.auto_improve and result["verdict"] in ("improve", "broken") \
                 and not _produced_by_improve(root, revision):
             fixes = [c for c in result["verdicts"] if c["status"] in ("fail", "partial")]
             picked = [i for i in result["improvements"] if i["impact"] == "high"] or result["improvements"][:1]
@@ -641,6 +648,9 @@ async def _run_review(app: FastAPI, review_id: str, auto: bool) -> None:
         return
     except asyncio.CancelledError:
         raise
+    except telemetry.BudgetExceededError as exc:
+        _set_review(root, review_id, status="failed", error=exc.detail[:600], error_code=exc.code)
+        return
     except Exception as exc:
         known = (ProviderError, ValueError, ReviewCaptureError)
         error = (str(exc) if isinstance(exc, known) else "The review failed unexpectedly.")[:600]
@@ -649,10 +659,19 @@ async def _run_review(app: FastAPI, review_id: str, auto: bool) -> None:
 
 def launch_review(app: FastAPI, revision_id: str, *, auto: bool) -> str:
     root: Path = app.state.data_dir
-    revision = core._get_revision(root, revision_id)
     review_id = str(uuid.uuid4())
     stamp = now()
     with connect(root, immediate=True) as db:
+        revision = db.execute("SELECT alternative_id FROM revisions WHERE id=?", (revision_id,)).fetchone()
+        if revision is None:
+            raise HTTPException(404, "Revision not found.")
+        active = db.execute(
+            "SELECT id FROM reviews WHERE revision_id=? AND status IN ('pending','running')", (revision_id,),
+        ).fetchone()
+        if active:
+            if auto:
+                return active["id"]
+            raise HTTPException(409, "A review is already in progress for this version.")
         db.execute(
             "INSERT INTO reviews(id, revision_id, alternative_id, status, created_at, updated_at) "
             "VALUES(?,?,?,'pending',?,?)",
@@ -665,16 +684,19 @@ def launch_review(app: FastAPI, revision_id: str, *, auto: bool) -> str:
 
 
 def launch_after_publish(app: FastAPI, revision_id: str) -> None:
-    config = provider_settings(app.state.data_dir)
-    if config.review_enabled and (config.vision_supported or config.review_model):
+    root = app.state.data_dir
+    legacy = provider_settings(root)
+    resolved = profile_store.resolve_role(root, "review")
+    if legacy.review_enabled and (resolved.settings.vision_supported or (resolved.profile_id is None and legacy.review_model)):
         launch_review(app, revision_id, auto=True)
 
 
-def _review_public(row) -> dict:
-    return {
+def _review_public(row, root: Path | None = None) -> dict:
+    payload = {
         "id": row["id"],
         "status": row["status"],
         "error": row["error"],
+        "error_code": row["error_code"],
         "model": row["model"],
         "score": row["score"],
         "verdict": row["verdict"],
@@ -693,20 +715,15 @@ def _review_public(row) -> dict:
         "auto_improve_operation_id": row["auto_improve_operation_id"],
         "created_at": row["created_at"],
     }
+    if root is not None:
+        summary = telemetry.summarize_usage(root, review_id=row["id"])["total"]
+        payload["usage"] = summary if summary["attempts"] > 0 else None
+    return payload
 
 
 def register_routes(app: FastAPI) -> None:
     @app.post("/api/revisions/{revision_id}/review", status_code=202)
     async def start_review(revision_id: str, request: Request):
-        root = request.app.state.data_dir
-        if not core._get_revision(root, revision_id):
-            raise HTTPException(404, "Revision not found.")
-        with connect(root) as db:
-            active = db.execute(
-                "SELECT 1 FROM reviews WHERE revision_id=? AND status IN ('pending','running')", (revision_id,)
-            ).fetchone()
-        if active:
-            raise HTTPException(409, "A review is already in progress for this version.")
         return {"review_id": launch_review(request.app, revision_id, auto=False)}
 
     @app.get("/api/revisions/{revision_id}/review")
@@ -717,7 +734,7 @@ def register_routes(app: FastAPI) -> None:
             ).fetchone()
         if not row:
             raise HTTPException(404, "No review for this version.")
-        return _review_public(row)
+        return _review_public(row, request.app.state.data_dir)
 
     @app.get("/api/reviews/{review_id}/shots/{index}")
     async def get_review_shot(review_id: str, index: int, request: Request):
@@ -727,10 +744,11 @@ def register_routes(app: FastAPI) -> None:
         shots = json_load(row["shots_json"]) if row else None
         if not shots or not 0 <= index < len(shots):
             raise HTTPException(404, "Screenshot not found.")
-        path = root / "reviews" / review_id / shots[index]["file"]
-        if not path.is_file():
+        folder = (root / "reviews" / review_id).resolve()
+        path = (folder / shots[index]["file"]).resolve()
+        if not path.is_relative_to(folder) or not path.is_file():
             raise HTTPException(404, "Screenshot not found.")
-        return FileResponse(path, media_type="image/jpeg")
+        return FileResponse(path, media_type="image/png" if path.suffix == ".png" else "image/jpeg")
 
     @app.get("/api/alternatives/{alternative_id}/criteria")
     async def get_criteria(alternative_id: str, request: Request):

@@ -8,12 +8,21 @@
   <title>Possibility Studio</title>
   <script src="/static/theme.js"></script>
   <link rel="stylesheet" href="/static/studio.css">
+  <link rel="stylesheet" href="/static/workbench.css">
   <script src="/static/vendor/prism.js" defer></script>
   <script src="/static/board.js" defer></script>
   <script src="/static/picker.js" defer></script>
+  <script src="/static/compare.js" defer></script>
+  <script src="/static/lineage.js" defer></script>
+  <script src="/static/editor.js" defer></script>
+  <script src="/static/stage.js" defer></script>
+  <script src="/static/telemetry.js" defer></script>
+  <script src="/static/assets.js" defer></script>
+  <script src="/static/router.js" defer></script>
   <script src="/static/app.js" defer></script>
 </head>
 <body data-view="start">
+  <div class="top-progress" id="top-progress" aria-hidden="true"><span></span></div>
   <div class="app-shell">
     <header class="topbar" data-component="topbar">
       <a class="wordmark" href="/" aria-label="Possibility Studio home">
@@ -21,11 +30,19 @@
         <span>possibility<span class="wordmark-light"> / studio</span></span>
       </a>
       <div class="topbar-meta">
+        <button class="command-trigger" id="open-command" type="button" title="Command palette (⌘K)" aria-label="Open command palette">
+          <svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14"/></svg>
+          <span>Jump</span>
+          <kbd id="command-kbd">⌘K</kbd>
+        </button>
         <details class="menu" id="projects-menu" data-component="sidebar">
           <summary class="settings-trigger">Projects</summary>
           <div class="menu-panel" aria-label="Projects">
             <button class="new-project-button" id="new-project-button" type="button">
               <span aria-hidden="true">＋</span> New exploration
+            </button>
+            <button class="import-menu-btn" id="import-project-menu-btn" type="button">
+              <span aria-hidden="true">↥</span> Import study (.zip)
             </button>
             <label class="sr-only" for="project-search">Filter studies</label>
             <input class="project-search" id="project-search" type="search" placeholder="Filter studies…" autocomplete="off">
@@ -36,6 +53,10 @@
           </div>
         </details>
         <button class="settings-trigger" id="theme-toggle" type="button" aria-pressed="false">Theme: Light</button>
+        <button class="profile-pill" id="profile-pill" type="button" hidden title="Active provider profile — click to manage">
+          <span class="profile-pill-dot" aria-hidden="true"></span>
+          <span class="profile-pill-text" id="profile-pill-text"></span>
+        </button>
         <button class="settings-trigger" id="open-settings" type="button">
           <span class="settings-glyph" aria-hidden="true">✳</span>
           Provider settings
@@ -49,9 +70,20 @@
           <h1 id="welcome-title">What do you want to <em>make?</em></h1>
           <p class="welcome-deck">Describe it. You get three directions, pick one, then keep shaping it.</p>
           <form class="brief-form" id="create-project-form">
+            <div class="brief-drop-overlay" id="brief-drop-overlay" aria-hidden="true">
+              <span>Drop reference image or study files</span>
+            </div>
             <p class="setup-banner" id="setup-banner" hidden>No provider is set up yet. <button type="button" class="button-text" id="setup-open-settings">Open Provider settings</button></p>
             <label class="sr-only" for="project-brief">Creative brief</label>
-            <textarea id="project-brief" class="grow" name="brief" required maxlength="5000" rows="4" placeholder="Describe the experience, the people it serves, and anything it should make possible."></textarea>
+            <textarea id="project-brief" class="grow" name="brief" required maxlength="5000" rows="4" placeholder="Describe the experience, the people it serves, and anything it should make possible. Paste or drop an image anytime."></textarea>
+            <div class="ref-preview-chip" id="ref-preview-chip" hidden>
+              <img id="ref-preview-thumb" alt="Selected reference preview">
+              <span class="ref-preview-meta">
+                <b id="ref-preview-label">Reference image</b>
+                <small>Attached as visual reference</small>
+              </span>
+              <button type="button" class="ref-preview-clear" id="ref-preview-clear" aria-label="Remove reference image" title="Remove reference image">×</button>
+            </div>
             <div class="attach-row">
               <label class="chip-upload" for="reference-image">
                 <span id="upload-name">＋ Reference image</span>
@@ -62,7 +94,9 @@
                 <input id="initial-assets" type="file" accept=".png,.jpg,.jpeg,.webp,.mp4,.webm,.glb,image/png,image/jpeg,image/webp,video/mp4,video/webm,model/gltf-binary" multiple>
               </label>
               <button class="chip-upload enhance-trigger" type="button" id="enhance-brief">✦ Enhance</button>
-              <button class="button-primary" type="submit"><span>Generate three directions</span><b aria-hidden="true">↗</b></button>
+              <button class="chip-upload" type="button" id="import-study-welcome" title="Import a portable .zip study archive">↥ Import .zip</button>
+              <input id="import-archive-input" type="file" accept=".zip,application/zip" hidden>
+              <button class="button-primary" type="submit"><span>Generate three directions</span><kbd class="kbd-inline" aria-hidden="true">⌘↵</kbd><b aria-hidden="true">↗</b></button>
             </div>
             <details class="more-options">
               <summary>Options</summary>
@@ -117,6 +151,11 @@
               <button class="button-secondary" type="submit">Try three more <span aria-hidden="true">↻</span></button>
             </form>
           </div>
+          <div class="directions-tools" id="directions-tools" hidden>
+            <button type="button" class="button-secondary" id="compare-directions-btn" hidden>Compare built directions <span aria-hidden="true">⇄</span></button>
+            <button type="button" class="button-secondary" id="toggle-remix-btn" aria-expanded="false" aria-controls="remix-bar">✦ Combine two directions</button>
+          </div>
+          <div class="remix-drawer" id="remix-bar" hidden></div>
           <div class="directions-grid" id="directions-grid">
             <div class="direction-empty">
               <span class="empty-number">01 — 03</span>
@@ -130,14 +169,20 @@
         <section class="prototype-section" data-component="canvas" aria-labelledby="prototype-title">
           <h2 class="sr-only" id="prototype-title">Working canvas</h2>
           <div class="shape-bar">
-            <button type="button" class="button-text" id="back-to-directions">← Directions</button>
+            <button type="button" class="button-text back-directions-btn" id="back-to-directions"><span class="arrow-left" aria-hidden="true">←</span> Directions</button>
             <details class="menu" id="history-menu">
-              <summary class="source-tab">History</summary>
+              <summary class="source-tab toolbar-btn">
+                <svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><path d="M8 4.8V8l2.2 1.4"/></svg>
+                <span>History</span>
+              </summary>
               <div class="menu-panel history-panel">
                 <div class="history-wrap" id="history-wrap" hidden>
                   <div class="history-heading">
                     <p class="rail-heading">Exploration history</p>
-                    <span id="history-count">00</span>
+                    <div class="history-heading-actions">
+                      <span id="history-count">00</span>
+                      <button type="button" class="history-map-btn" id="open-lineage-map" title="Open spatial lineage map (G)">Map ⤢</button>
+                    </div>
                   </div>
                   <div class="history-list" id="history-list"></div>
                 </div>
@@ -145,33 +190,51 @@
             </details>
             <span class="canvas-spacer"></span>
             <div class="canvas-actions" id="canvas-actions" hidden>
-              <div class="source-tabs" role="tablist" aria-label="Prototype view">
+              <div class="source-tabs seg-group" role="tablist" aria-label="Prototype view">
                 <button class="source-tab active" id="preview-tab" role="tab" aria-selected="true" aria-controls="preview-panel" type="button">Preview</button>
-                <button class="source-tab" id="source-tab" role="tab" aria-selected="false" aria-controls="source-panel" type="button">Source</button>
+                <button class="source-tab" id="compare-tab" role="tab" aria-selected="false" aria-controls="compare-panel" type="button" title="Compare versions or directions (C)">Compare</button>
+                <button class="source-tab" id="source-tab" role="tab" aria-selected="false" aria-controls="source-panel" type="button">Code</button>
                 <button class="source-tab" id="board-tab" role="tab" aria-selected="false" aria-controls="board-panel" type="button">Board</button>
               </div>
-              <div class="viewport-controls" id="viewport-controls" role="group" aria-label="Preview viewport size">
+              <div class="viewport-controls seg-group" id="viewport-controls" role="group" aria-label="Preview viewport size">
                 <button class="source-tab active" type="button" data-vp="fill" title="Fill stage">Fill</button>
                 <button class="source-tab" type="button" data-vp="desktop" title="Desktop 1280×800">1280</button>
                 <button class="source-tab" type="button" data-vp="tablet" title="Tablet 768×1024">768</button>
                 <button class="source-tab" type="button" data-vp="phone" title="Phone 390×844">390</button>
                 <button class="source-tab" id="viewport-flip" type="button" aria-label="Flip preview orientation" title="Flip portrait / landscape" disabled>⇄</button>
+                <button class="source-tab" id="viewport-matrix" type="button" data-vp="matrix" title="Simultaneous Desktop + Tablet + Phone wall (M)">Matrix</button>
               </div>
               <div class="zoom-controls" id="zoom-controls" role="group" aria-label="Preview zoom">
                 <button class="source-tab" id="zoom-out" type="button" aria-label="Zoom out of the preview" title="Zoom out (⌘−)">−</button>
                 <button class="source-tab" id="zoom-reset" type="button" aria-label="Reset preview zoom" title="Reset zoom (⌘0)">100%</button>
                 <button class="source-tab" id="zoom-in" type="button" aria-label="Zoom in to the preview" title="Zoom in (⌘+)">+</button>
               </div>
-              <button class="source-tab" id="inspect-toggle" type="button" aria-pressed="false" title="Point at a part (Alt+I)">Point at a part</button>
-              <button class="source-tab focus-button" id="focus-button" type="button" aria-pressed="false" title="Focus on the preview (F)">Focus</button>
-              <button class="source-tab fullscreen-button" id="fullscreen-button" type="button">Fullscreen</button>
-              <button class="source-tab" id="open-details" type="button">Details</button>
+              <span class="toolbar-sep" aria-hidden="true"></span>
+              <button class="source-tab toolbar-btn" id="inspect-toggle" type="button" aria-pressed="false" title="Point at a part (Alt+I)">
+                <svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="3.5"/><path d="M8 1.5v2.2M8 12.3v2.2M1.5 8h2.2M12.3 8h2.2"/></svg>
+                <span>Point at a part</span>
+              </button>
+              <button class="source-tab toolbar-btn focus-button" id="focus-button" type="button" aria-pressed="false" title="Focus on the preview (F)">
+                <svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M5.5 2.5h-3v3M10.5 2.5h3v3M5.5 13.5h-3v-3M10.5 13.5h3v-3"/></svg>
+                <span>Focus</span>
+              </button>
+              <button class="source-tab toolbar-btn fullscreen-button" id="fullscreen-button" type="button" title="Enter fullscreen">
+                <svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M10 2.5h3.5V6M6 13.5H2.5V10M13.5 2.5L9.5 6.5M2.5 13.5l4-4"/></svg>
+                <span>Fullscreen</span>
+              </button>
+              <button class="source-tab toolbar-btn" id="open-details" type="button" title="Study details & files">
+                <svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 4.5h10M3 8h10M3 11.5h6"/></svg>
+                <span>Details</span>
+              </button>
               <details class="menu export-menu" id="export-menu">
-                <summary class="button-export">Export <span aria-hidden="true">↓</span></summary>
+                <summary class="button-export">Export <span class="arrow-down" aria-hidden="true">↓</span></summary>
                 <div class="menu-panel export-panel" aria-label="Export this version">
                   <a class="export-item" id="export-link" href="#" download><b>HTML file</b><small>The page as one standalone file</small></a>
+                  <button class="export-item" id="export-snapshot-desktop" type="button"><b>PNG snapshot (2×)</b><small>Crisp 2560 × 1600 capture of this version</small></button>
+                  <button class="export-item" id="export-showcase" type="button"><b>Showcase card</b><small>Editorial board with palette, desktop &amp; mobile</small></button>
                   <button class="export-item" id="export-skill" type="button"><b>Skill bundle</b><small>The look and build, reusable by an agent</small></button>
                   <button class="export-item" id="export-project" type="button"><b>Project handoff</b><small>A zip for developers and coding agents</small></button>
+                  <button class="export-item" id="export-archive" type="button"><b>Study archive (.zip)</b><small>Portable backup of all versions, branches &amp; files</small></button>
                 </div>
               </details>
             </div>
@@ -179,9 +242,15 @@
           <div class="canvas-meta" id="canvas-meta" hidden>
             <span class="canvas-project-title" id="canvas-project-title"></span>
             <span class="canvas-dot" aria-hidden="true">·</span>
+            <span class="rev-stepper" id="rev-stepper" hidden>
+              <button type="button" class="rev-step-btn" id="rev-prev" aria-label="Previous version" title="Older version ([)">‹</button>
+              <span class="rev-pos" id="rev-pos">v1</span>
+              <button type="button" class="rev-step-btn" id="rev-next" aria-label="Next version" title="Newer version (])">›</button>
+            </span>
             <span id="revision-label"></span>
             <span class="canvas-dot" aria-hidden="true">·</span>
             <span id="revision-model"></span>
+            <button type="button" class="usage-chip" id="usage-chip" hidden title="View token &amp; spend ledger"></button>
             <span class="canvas-viewport-badge" id="canvas-viewport-badge" hidden></span>
             <span class="canvas-spacer"></span>
             <button type="button" class="review-chip" id="review-chip" hidden></button>
@@ -190,6 +259,12 @@
           <div class="workspace" id="workspace">
             <div class="stage" id="stage">
               <div class="preview-shell" id="preview-shell">
+                <div class="inspect-hud" id="inspect-hud" role="status" aria-live="polite" hidden>
+                  <span class="inspect-hud-dot" aria-hidden="true"></span>
+                  <span>Click any element to target it for your edit</span>
+                  <kbd>Esc</kbd>
+                  <button type="button" class="inspect-hud-exit" id="inspect-hud-exit">Done</button>
+                </div>
                 <div class="preview-empty" id="preview-empty">
                   <span class="canvas-cross" aria-hidden="true">＋</span>
                   <p class="overline">The canvas is ready</p>
@@ -201,30 +276,40 @@
                       <iframe id="prototype-frame" title="Runnable prototype preview" sandbox="allow-scripts"></iframe>
                     </div>
                   </div>
+                  <div class="stage-matrix" id="stage-matrix" hidden></div>
                 </div>
+                <div class="compare-panel" id="compare-panel" role="tabpanel" aria-labelledby="compare-tab" hidden></div>
                 <div class="board-panel" id="board-panel" role="tabpanel" aria-label="Build board" hidden></div>
                 <div class="source-panel" id="source-panel" role="tabpanel" aria-labelledby="source-tab" hidden>
                   <div class="source-toolbar">
                     <span class="source-size" id="source-size"></span>
+                    <div class="source-search-wrap">
+                      <input type="search" class="source-search" id="source-search" placeholder="Find in HTML…" autocomplete="off" spellcheck="false" aria-label="Find in HTML source">
+                      <span class="source-match-count" id="source-match-count" hidden></span>
+                      <button type="button" class="source-tool-btn source-nav-btn" id="source-find-prev" title="Previous match" aria-label="Previous match" hidden>↑</button>
+                      <button type="button" class="source-tool-btn source-nav-btn" id="source-find-next" title="Next match" aria-label="Next match" hidden>↓</button>
+                    </div>
                     <span class="canvas-spacer"></span>
+                    <button type="button" class="source-tool-btn source-edit-toggle" id="source-edit-toggle" aria-pressed="false" title="Toggle live code workbench (⌘E)">✎ Edit live</button>
                     <button type="button" class="source-tool-btn" id="source-wrap" aria-pressed="true">Wrap</button>
                     <button type="button" class="source-tool-btn" id="source-copy">Copy HTML</button>
                   </div>
-                  <pre><code id="source-code"></code></pre>
+                  <pre id="source-read-pre"><code id="source-code"></code></pre>
+                  <div class="live-editor-mount" id="live-editor-mount" hidden></div>
                 </div>
               </div>
-              <p class="sandbox-note" id="sandbox-note" hidden>Interactive browser prototype. External services are not connected.</p>
+              <p class="sandbox-note" id="sandbox-note" hidden>Interactive browser prototype. External services are not connected. <button type="button" class="shortcuts-hint-btn" id="open-shortcuts" title="Keyboard shortcuts (?)">Shortcuts <kbd>?</kbd></button></p>
               <div class="preview-error" id="preview-error" role="status" hidden></div>
             </div>
             <aside class="tool-panel" id="tool-panel" aria-label="Tools">
-              <div class="panel-handle" id="panel-handle" role="separator" tabindex="0" aria-label="Resize the tool panel" aria-orientation="vertical"></div>
+              <div class="panel-handle" id="panel-handle" role="separator" tabindex="0" aria-label="Resize the tool panel" aria-orientation="vertical"><span class="panel-width-tip" id="panel-width-tip" aria-hidden="true"></span></div>
               <div class="panel-head">
-                <div class="panel-tabs" role="tablist" aria-label="Tools">
+                <div class="panel-tabs seg-group" role="tablist" aria-label="Tools">
                   <button type="button" class="panel-tab active" id="panel-tab-edit" role="tab" aria-selected="true" aria-controls="panel-edit" data-tab="edit" title="Edit"><b aria-hidden="true">E</b><span>Edit</span></button>
                   <button type="button" class="panel-tab" id="panel-tab-report" role="tab" aria-selected="false" aria-controls="panel-report" data-tab="report" title="Report"><b aria-hidden="true">R</b><span>Report</span></button>
                   <button type="button" class="panel-tab" id="panel-tab-colors" role="tab" aria-selected="false" aria-controls="panel-colors" data-tab="colors" title="Colors"><b aria-hidden="true">C</b><span>Colors</span></button>
                 </div>
-                <button type="button" class="panel-fold" id="panel-fold" aria-expanded="true" aria-label="Fold the tool panel" title="Fold the tool panel"></button>
+                <button type="button" class="panel-fold" id="panel-fold" aria-expanded="true" aria-label="Fold the tool panel" title="Fold the tool panel (⌘\)"></button>
               </div>
               <div class="panel-body">
                 <div class="panel-page" id="panel-edit" role="tabpanel" aria-labelledby="panel-tab-edit">
@@ -235,13 +320,20 @@
                       <ul class="next-steps-list" id="next-steps-list"></ul>
                       <button type="button" class="button-text" id="next-steps-retry" hidden>Suggest next steps</button>
                     </div>
+                    <p class="branch-cue" id="branch-cue" hidden></p>
                     <ul class="target-list" id="target-list" aria-label="Parts you picked" hidden></ul>
                     <form class="refine-form" id="refine-form">
                       <label class="sr-only" for="refine-instruction">Describe a change to this saved prototype</label>
                       <textarea id="refine-instruction" class="grow" required maxlength="2000" rows="2" placeholder="Describe any change — visual, structural, or interactive."></textarea>
-                      <button class="button-primary" type="submit">Apply changes <span aria-hidden="true">↗</span></button>
+                      <div class="refine-actions-row">
+                        <div class="refine-actions-left">
+                          <button class="chip-upload enhance-trigger refine-enhance-btn" type="button" id="enhance-edit">✦ Enhance</button>
+                          <button class="chip-upload refine-asset-btn" type="button" id="refine-insert-asset" hidden title="Reference an attached study file">＋ File</button>
+                          <div class="refine-asset-popover" id="refine-asset-popover" hidden></div>
+                        </div>
+                        <button class="button-primary" type="submit"><span>Apply changes</span><kbd class="kbd-inline" aria-hidden="true">⌘↵</kbd><span aria-hidden="true">↗</span></button>
+                      </div>
                     </form>
-                    <button class="button-text enhance-trigger" type="button" id="enhance-edit">✦ Enhance this edit</button>
                     <label class="refine-eye" id="refine-eye"><input type="checkbox" id="refine-screenshot" checked><span>Show the model this screen</span><small id="refine-eye-note">A screenshot of the current version, plus close-ups of parts you picked, goes with the edit.</small></label>
                   </section>
                 </div>
@@ -292,6 +384,7 @@
       <h2 id="settings-title">Provider settings</h2>
       <p class="settings-description">Configure an OpenAI-compatible chat completions endpoint. The key stays on this machine and is never sent back to the browser.</p>
       <form id="settings-form">
+        <section class="profiles-studio" id="profiles-studio" aria-label="Saved provider profiles and model roles"></section>
         <h3 class="settings-group">Connection</h3>
         <div class="settings-grid-2">
           <div>
@@ -341,6 +434,7 @@
             <label class="field-label" for="reasoning-effort">Reasoning <span>Optional</span></label>
             <select id="reasoning-effort">
               <option value="">Provider default</option>
+              <option value="none">Off (no reasoning)</option>
               <option value="low">Low</option>
               <option value="medium">Medium</option>
               <option value="high">High</option>
@@ -354,6 +448,8 @@
         <label class="checkbox-line"><input id="auto-repair" type="checkbox"><span><b>Try one repair after browser checks</b><small>Uses observed browser issues for at most one targeted repair.</small></span></label>
         <label class="checkbox-line"><input id="review-enabled" type="checkbox"><span><b>Review every new version</b><small>An independent model looks at screenshots and grades them against the success criteria. Needs image input.</small></span></label>
         <label class="checkbox-line"><input id="auto-improve" type="checkbox"><span><b>Improve once when a review fails</b><small>Runs one improve edit automatically. Costs about as much as one edit.</small></span></label>
+        <label class="checkbox-line"><input id="auto-suggestions" type="checkbox" checked><span><b>Suggest three next steps after each build</b><small>Uses the auxiliary role to draft follow-up moves. Turn off to save calls.</small></span></label>
+        <p class="multiplier-hint" id="multiplier-hint" hidden></p>
         <label class="field-label" for="review-model">Review model <span>Optional · separate vision model</span></label>
         <div class="combo">
           <input id="review-model" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="review-model-options" maxlength="200" autocomplete="off" spellcheck="false" placeholder="Same as the main model">
@@ -361,6 +457,7 @@
           <ul class="combo-list" id="review-model-options" role="listbox" aria-label="Models" hidden></ul>
         </div>
         <p class="field-hint">A separate model that accepts images judges more independently, even if the main model is text-only.</p>
+        <div class="daily-budget-box" id="daily-budget-box"></div>
         <p class="settings-test-result" id="settings-test-result" role="status" aria-live="polite" hidden></p>
         <p class="settings-warning" id="settings-warning" role="status"></p>
         <p class="settings-error" id="settings-error" role="alert" hidden></p>
@@ -488,7 +585,7 @@
       <p class="overline">Taste</p>
       <h2 id="enhance-title">Enhance</h2>
       <p class="settings-description" id="enhance-description">Rewrites your words as a creative director would. Your facts and intent stay; the taste gets sharper.</p>
-      <div class="level-switch" role="radiogroup" aria-label="How far to push">
+      <div class="level-switch seg-group" role="radiogroup" aria-label="How far to push">
         <button type="button" role="radio" data-level="subtle" aria-checked="false">Subtle</button>
         <button type="button" role="radio" data-level="bold" aria-checked="true">Bold</button>
         <button type="button" role="radio" data-level="extreme" aria-checked="false">Extreme</button>
@@ -518,7 +615,10 @@
         <textarea id="details-project-brief" rows="4" maxlength="5000" required></textarea>
         <div class="study-edit-actions">
           <button type="button" class="button-text danger-text" id="delete-project-button">Delete study</button>
-          <button type="submit" class="button-secondary" id="save-study-button">Save changes</button>
+          <div class="profiles-actions">
+            <button type="button" class="button-secondary enhance-trigger" id="enhance-study-brief">✦ Enhance brief</button>
+            <button type="submit" class="button-secondary" id="save-study-button">Save changes</button>
+          </div>
         </div>
         <p class="settings-error" id="details-error" role="alert" hidden></p>
       </form>
@@ -527,6 +627,8 @@
         <h3 id="details-direction-title"></h3>
         <p id="details-direction-thesis"></p>
       </div>
+      <section class="details-reference-box" id="details-reference-box" aria-label="Visual reference"></section>
+      <section class="study-budget-box" id="study-budget-box" aria-label="Study spend budget"></section>
       <section class="project-assets" aria-labelledby="project-assets-title">
         <div class="asset-heading">
           <div><p class="overline">Available to this study</p><h3 id="project-assets-title">Prototype files</h3></div>
@@ -536,8 +638,9 @@
             <button class="button-secondary" id="asset-upload-submit" type="submit">Upload <span aria-hidden="true">↗</span></button>
           </form>
         </div>
-        <p class="asset-help">PNG, JPEG, WebP, MP4, WebM, and self-contained GLB · 20 MB per file, 50 MB per study. Files are immutable after upload.</p>
-        <ul class="asset-list" id="project-assets-list" aria-live="polite"></ul>
+        <p class="asset-help">PNG, JPEG, WebP, MP4, WebM, and self-contained GLB · 20 MB per file, 50 MB active per study. Retiring or replacing a file keeps earlier versions intact.</p>
+        <div class="asset-quota-mount" id="asset-quota-mount"></div>
+        <ul class="asset-list asset-visual-grid" id="project-assets-list" aria-live="polite"></ul>
         <p class="asset-upload-status" id="asset-upload-status" role="status" aria-live="polite" hidden></p>
       </section>
     </div>
@@ -571,6 +674,91 @@
       </details>
     </div>
   </aside>
+  <dialog class="command-dialog" id="command-dialog" data-component="command-palette" aria-label="Command palette">
+    <div class="command-head">
+      <svg class="ui-icon command-search-icon" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14"/></svg>
+      <input class="command-input" id="command-input" type="text" placeholder="Jump to a study, version, or action…" autocomplete="off" spellcheck="false" aria-label="Search studies and actions" aria-controls="command-list" aria-autocomplete="list">
+      <kbd class="command-esc">Esc</kbd>
+    </div>
+    <ul class="command-list" id="command-list" role="listbox" aria-label="Commands"></ul>
+    <footer class="command-foot">
+      <span><kbd>↑</kbd><kbd>↓</kbd> navigate</span>
+      <span><kbd>↵</kbd> run</span>
+      <span><kbd>?</kbd> all shortcuts</span>
+    </footer>
+  </dialog>
+
+  <dialog class="settings-dialog shortcuts-dialog" id="shortcuts-dialog" data-component="shortcuts" aria-labelledby="shortcuts-title">
+    <form method="dialog" class="dialog-chrome"><button class="dialog-close" aria-label="Close keyboard shortcuts">×</button></form>
+    <div class="settings-content">
+      <p class="overline">Quick reference</p>
+      <h2 id="shortcuts-title">Keyboard shortcuts</h2>
+      <div class="shortcuts-grid">
+        <section class="shortcuts-group">
+          <h3>Navigation</h3>
+          <dl>
+            <div><dt>Command palette</dt><dd><kbd>⌘</kbd><kbd>K</kbd></dd></div>
+            <div><dt>Older / newer version</dt><dd><kbd>[</kbd> <kbd>]</kbd></dd></div>
+            <div><dt>Compare versions</dt><dd><kbd>C</kbd></dd></div>
+            <div><dt>Spatial lineage map</dt><dd><kbd>G</kbd></dd></div>
+            <div><dt>Submit brief or edit</dt><dd><kbd>⌘</kbd><kbd>↵</kbd></dd></div>
+            <div><dt>Keyboard shortcuts</dt><dd><kbd>?</kbd></dd></div>
+          </dl>
+        </section>
+        <section class="shortcuts-group">
+          <h3>Canvas &amp; tools</h3>
+          <dl>
+            <div><dt>Point at a part</dt><dd><kbd>Alt</kbd><kbd>I</kbd></dd></div>
+            <div><dt>Responsive stage matrix</dt><dd><kbd>M</kbd></dd></div>
+            <div><dt>Live code studio / save</dt><dd><kbd>⌘E</kbd> <kbd>⌘S</kbd></dd></div>
+            <div><dt>Focus mode</dt><dd><kbd>F</kbd></dd></div>
+            <div><dt>Fold tool panel</dt><dd><kbd>⌘</kbd><kbd>\</kbd></dd></div>
+            <div><dt>Zoom in / out / reset</dt><dd><kbd>⌘+</kbd> <kbd>⌘−</kbd> <kbd>⌘0</kbd></dd></div>
+            <div><dt>Load suggestion without running</dt><dd><kbd>⇧</kbd><kbd>Click</kbd></dd></div>
+            <div><dt>Close menu / exit mode</dt><dd><kbd>Esc</kbd></dd></div>
+          </dl>
+        </section>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog class="settings-dialog lineage-dialog" id="lineage-dialog" data-component="lineage" aria-labelledby="lineage-title">
+    <form method="dialog" class="dialog-chrome"><button class="dialog-close" aria-label="Close lineage map">×</button></form>
+    <div class="settings-content">
+      <div class="lineage-map-head">
+        <div>
+          <p class="overline">Exploration DAG</p>
+          <h2 id="lineage-title">Spatial lineage</h2>
+        </div>
+        <div class="profiles-actions" id="lineage-map-controls"></div>
+      </div>
+      <div class="lineage-map-viewport" id="lineage-map-viewport">
+        <div class="lineage-map-canvas" id="lineage-map-canvas"></div>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog class="settings-dialog showcase-dialog" id="showcase-dialog" data-component="showcase" aria-labelledby="showcase-title">
+    <form method="dialog" class="dialog-chrome"><button class="dialog-close" aria-label="Close showcase composer">×</button></form>
+    <div class="settings-content">
+      <p class="overline">Presentation</p>
+      <h2 id="showcase-title">Studio showcase card</h2>
+      <p class="settings-description">High-resolution 2× presentation board combining your direction palette, typography, desktop frame, and mobile frame.</p>
+      <div class="showcase-toolbar" id="showcase-toolbar"></div>
+      <div class="showcase-canvas-wrap" id="showcase-canvas-wrap"></div>
+      <p class="settings-error" id="showcase-error" role="alert" hidden></p>
+    </div>
+  </dialog>
+
+  <dialog class="settings-dialog usage-dialog" id="usage-dialog" data-component="usage" aria-labelledby="usage-title">
+    <form method="dialog" class="dialog-chrome"><button class="dialog-close" aria-label="Close usage ledger">×</button></form>
+    <div class="settings-content">
+      <p class="overline">Metered telemetry</p>
+      <h2 id="usage-title">Token &amp; spend ledger</h2>
+      <div id="usage-ledger-mount"></div>
+    </div>
+  </dialog>
+
   <div class="toast" id="toast" popover="manual" role="status" aria-live="polite" hidden></div>
 </body>
 </html>

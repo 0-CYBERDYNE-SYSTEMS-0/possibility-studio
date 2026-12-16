@@ -148,12 +148,14 @@
     target.addEventListener("pointerdown", (event) => {
       event.preventDefault();
       target.setPointerCapture(event.pointerId);
+      target.classList.add("is-dragging");
       const move = (pointer) => {
         const box = target.getBoundingClientRect();
         onMove(clamp((pointer.clientX - box.left) / box.width, 0, 1), clamp((pointer.clientY - box.top) / box.height, 0, 1));
       };
       move(event);
       const up = () => {
+        target.classList.remove("is-dragging");
         target.removeEventListener("pointermove", move);
         target.removeEventListener("pointerup", up);
         target.removeEventListener("pointercancel", up);
@@ -169,8 +171,9 @@
 
   function close(commit) {
     if (!current) return;
-    const { root, options, state, original, onKey, onDown, onReflow } = current;
+    const { root, options, state, original, onKey, onDown, onReflow, cancelRaf } = current;
     current = null;
+    cancelRaf?.();
     document.removeEventListener("keydown", onKey, true);
     document.removeEventListener("pointerdown", onDown, true);
     window.removeEventListener("resize", onReflow);
@@ -178,6 +181,7 @@
     root.remove();
     const value = hexOf(state);
     if (commit && value !== original) {
+      options.onInput?.(value);
       remember(value);
       options.onCommit?.(value);
     } else if (!commit) {
@@ -304,18 +308,48 @@
 
     function rgba() { return { ...hsvToRgb(state), a: state.a }; }
 
+    let inputRaf = 0;
+    const emitInput = () => {
+      if (inputRaf) return;
+      inputRaf = requestAnimationFrame(() => {
+        inputRaf = 0;
+        options.onInput?.(hexOf(state));
+      });
+    };
+
     function setColor(color, fromInput) {
       if (!color) return;
       const hsv = rgbToHsv(color);
       if (hsv.s === 0 || hsv.v === 0) hsv.h = state.h;
       Object.assign(state, hsv, { a: color.a });
       paint(!fromInput);
-      options.onInput?.(hexOf(state));
+      emitInput();
     }
 
     function fillRow(row, values, label) {
-      row.replaceChildren(...values.map((item) => chip(item.value || item, item.label || label, (value) => setColor(parse(value)))));
+      if (row.children.length === values.length) {
+        values.forEach((item, index) => {
+          const btn = row.children[index];
+          const val = item.value || item;
+          const lbl = item.label || label;
+          const titleText = (lbl ? lbl + " " : "") + val;
+          btn.style.setProperty("--chip", val);
+          btn.dataset.value = val;
+          btn.title = titleText;
+          btn.setAttribute("aria-label", titleText);
+        });
+        return;
+      }
+      row.replaceChildren(...values.map((item) => {
+        const val = item.value || item;
+        const btn = chip(val, item.label || label, () => setColor(parse(btn.dataset.value)));
+        btn.dataset.value = val;
+        return btn;
+      }));
     }
+
+    if (others.length) fillRow(pageRow, others);
+    if (recentList.length) fillRow(recentRow, recentList, "Recent");
 
     function paint(syncInput = true) {
       const color = rgba();
@@ -349,13 +383,11 @@
       ]);
       const steps = [-0.3, -0.2, -0.1, 0.1, 0.2, 0.3];
       fillRow(shades, steps.map((step) => ({ label: (step > 0 ? "Lighter " : "Darker ") + Math.abs(step * 100) + "%", value: adjust(hex, (c) => ({ ...c, l: lch.l + step })) })));
-      fillRow(pageRow, others);
-      fillRow(recentRow, readList(RECENT_KEY), "Recent");
     }
 
-    drag(area, (x, y) => { state.s = x; state.v = 1 - y; paint(); options.onInput?.(hexOf(state)); });
-    drag(hue, (x) => { state.h = x * 360; paint(); options.onInput?.(hexOf(state)); });
-    drag(alpha, (x) => { state.a = round(x, 2); paint(); options.onInput?.(hexOf(state)); });
+    drag(area, (x, y) => { state.s = x; state.v = 1 - y; paint(); emitInput(); });
+    drag(hue, (x) => { state.h = x * 360; paint(); emitInput(); });
+    drag(alpha, (x) => { state.a = round(x, 2); paint(); emitInput(); });
     const keys = (target, apply) => target.addEventListener("keydown", (event) => {
       const step = event.shiftKey ? 10 : 1;
       const dx = event.key === "ArrowRight" ? step : event.key === "ArrowLeft" ? -step : 0;
@@ -409,7 +441,8 @@
     document.addEventListener("pointerdown", onDown, true);
     window.addEventListener("resize", onReflow);
     window.addEventListener("scroll", onReflow, true);
-    current = { root, options, state, original, onKey, onDown, onReflow };
+    const cancelRaf = () => { if (inputRaf) { cancelAnimationFrame(inputRaf); inputRaf = 0; } };
+    current = { root, options, state, original, onKey, onDown, onReflow, cancelRaf };
     paint();
     place();
     area.focus({ preventScroll: true });
@@ -437,7 +470,10 @@
       return { reset() {} };
     }
 
-    const intro = el("p", "theme-intro", "Click a color to change it. Theme colors update the preview at once. Canvas and 3D colors update after you save.");
+    const intro = el("p", "theme-intro", "Click a color to edit live, or right-click to copy hex. Canvas and 3D colors update after you save.");
+    const strip = el("div", "theme-strip");
+    strip.setAttribute("role", "presentation");
+    const stripBands = new Map();
     const varGrid = el("div", "theme-grid");
     const literalGrid = el("div", "theme-grid");
     const toolsRow = el("div", "theme-tools");
@@ -495,6 +531,22 @@
           onNoChange: () => { history.pop(); paint(); },
         });
       });
+      button.addEventListener("contextmenu", (event) => {
+        event.preventDefault();
+        const hex = values.get(entry.key);
+        navigator.clipboard?.writeText(hex).then(() => {
+          const codeEl = button.querySelector("code");
+          if (codeEl) {
+            codeEl.textContent = "Copied!";
+            setTimeout(() => { codeEl.textContent = values.get(entry.key); }, 1100);
+          }
+        });
+      });
+      const band = el("i");
+      band.title = entry.label + " · click to edit";
+      band.addEventListener("click", () => button.click());
+      stripBands.set(entry.key, band);
+      strip.append(band);
       return button;
     }
 
@@ -505,6 +557,11 @@
         button.querySelector(".theme-sample").style.setProperty("--chip", value);
         button.querySelector("code").textContent = value;
         button.classList.toggle("is-changed", toHex(parse(value)) !== toHex(parse(entry.base)));
+        const band = stripBands.get(entry.key);
+        if (band) {
+          band.style.backgroundColor = value;
+          band.title = entry.label + " (" + value + ") · click to edit";
+        }
       });
       const total = changed().length;
       count.textContent = total ? total + (total === 1 ? " change" : " changes") : "No changes";
@@ -626,7 +683,7 @@
 
     varGrid.append(...entries.filter((e) => e.kind === "var").map(tile));
     literalGrid.append(...entries.filter((e) => e.kind === "literal").map(tile));
-    container.append(intro);
+    container.append(intro, strip);
     if (varGrid.children.length) container.append(el("h3", "theme-heading", "Theme colors"), varGrid);
     if (literalGrid.children.length) container.append(el("h3", "theme-heading", "Other colors in the code"), literalGrid);
     container.append(el("h3", "theme-heading", "Change all"), toolsRow, themesRow, foot);
@@ -644,5 +701,16 @@
     };
   }
 
-  window.StudioPicker = { open, close, mountTheme, parse, toHex, contrast };
+  function broadcastPreview(data) {
+    const payload = Object.assign({ type: "possibility-studio-theme" }, data || {});
+    document.querySelectorAll('iframe[sandbox="allow-scripts"]').forEach((frame) => {
+      try {
+        if (frame.contentWindow) frame.contentWindow.postMessage(payload, "*");
+      } catch {
+        // Ignore unloaded frames
+      }
+    });
+  }
+
+  window.StudioPicker = { open, close, mountTheme, broadcastPreview, parse, toHex, contrast };
 })();

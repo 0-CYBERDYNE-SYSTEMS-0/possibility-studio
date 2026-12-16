@@ -30,11 +30,94 @@
     boardActive: false,
     directionsStream: null,
     clearKeyNext: false,
+    selectedProfileSnapshot: null,
+    notifiedFailedReviews: new Set(),
     toastTimer: null,
     deleteArmed: false,
     viewportMode: "fill",
     viewportFlipped: false,
+    canvasView: "preview",
+    compareAgainst: null,
+    compare: null,
+    lineageMap: null,
+    editor: null,
+    stage: null,
+    telemetry: null,
+    assetsStudio: null,
+    router: null,
+    projectCache: new Map(),
+    revisionCache: new Map(),
+    inflightPrefetch: new Map(),
+    refPreviewUrl: null,
+    sliderUpdaters: [],
   };
+
+  const IS_MAC = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || "");
+  const MOD_GLYPH = IS_MAC ? "⌘" : "Ctrl+";
+
+  function cacheSet(map, key, value, maxSize) {
+    if (map.has(key)) map.delete(key);
+    map.set(key, value);
+    if (map.size > maxSize) map.delete(map.keys().next().value);
+  }
+
+  let progressTimer = null;
+  function setTopProgress(active) {
+    const bar = $("#top-progress");
+    if (!bar) return;
+    clearTimeout(progressTimer);
+    if (active) {
+      bar.classList.remove("is-done");
+      void bar.offsetWidth;
+      bar.classList.add("is-loading");
+    } else if (bar.classList.contains("is-loading")) {
+      bar.classList.remove("is-loading");
+      bar.classList.add("is-done");
+      progressTimer = setTimeout(() => { bar.classList.remove("is-done"); }, 460);
+    }
+  }
+
+  function prefetchProject(projectId) {
+    if (!projectId || state.projectCache.has(projectId)) return;
+    const key = "p:" + projectId;
+    if (state.inflightPrefetch.has(key)) return;
+    const req = api("/api/projects/" + encodeURIComponent(projectId))
+      .then((project) => {
+        project.assets = Array.isArray(project.assets) ? project.assets : [];
+        cacheSet(state.projectCache, projectId, project, 24);
+        if (project.latest_revision_id) prefetchRevision(project.latest_revision_id);
+      })
+      .catch(() => {})
+      .finally(() => { state.inflightPrefetch.delete(key); });
+    state.inflightPrefetch.set(key, req);
+  }
+
+  function prefetchRevision(revisionId) {
+    if (!revisionId || state.revisionCache.has(revisionId)) return;
+    const key = "r:" + revisionId;
+    if (state.inflightPrefetch.has(key)) return;
+    const req = api("/api/revisions/" + encodeURIComponent(revisionId))
+      .then((revision) => { cacheSet(state.revisionCache, revisionId, revision, 40); })
+      .catch(() => {})
+      .finally(() => { state.inflightPrefetch.delete(key); });
+    state.inflightPrefetch.set(key, req);
+  }
+
+  function syncDocumentTitle() {
+    const act = state.activity;
+    const base = state.project && state.project.title ? state.project.title + " — Possibility Studio" : "Possibility Studio";
+    if (act && ["queued", "running", "submitting"].includes(act.status)) {
+      document.title = "● " + act.title + " — Possibility Studio";
+    } else if (act && act.status === "ready" && document.hidden) {
+      document.title = "✓ " + act.title + " — Possibility Studio";
+    } else {
+      document.title = base;
+    }
+  }
+
+  function syncAllSliders() {
+    requestAnimationFrame(() => state.sliderUpdaters.forEach((fn) => fn()));
+  }
 
   const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const keySlot = (slot) => "studio-key:" + slot;
@@ -62,7 +145,9 @@
       headers: { ...(options.headers || {}) },
     });
     const type = response.headers.get("content-type") || "";
-    const payload = type.includes("application/json") ? await response.json() : await response.text();
+    const payload = response.status === 204
+      ? null
+      : type.includes("application/json") ? await response.json() : await response.text();
     if (!response.ok) {
       let message = payload && typeof payload === "object" ? payload.detail : "";
       if (payload && typeof payload === "object" && Array.isArray(payload.errors) && payload.errors.length) {
@@ -74,6 +159,13 @@
       }
       const err = new Error(message || "The studio request failed (" + response.status + ").");
       err.status = response.status;
+      if (payload && typeof payload === "object") {
+        err.code = payload.code || null;
+        err.scope = payload.scope || null;
+        err.limit_usd_micros = payload.limit_usd_micros;
+        err.available_usd_micros = payload.available_usd_micros;
+        err.detail = message || payload.detail || "";
+      }
       throw err;
     }
     return payload;
@@ -97,17 +189,24 @@
     const toast = $("#toast");
     toast.textContent = message;
     toast.hidden = false;
+    toast.style.animation = "none";
+    void toast.offsetWidth;
+    toast.style.animation = "";
     if (typeof toast.showPopover === "function") {
       try { toast.hidePopover(); } catch { /* not open */ }
       try { toast.showPopover(); } catch { /* fallback to normal flow */ }
     }
     clearTimeout(state.toastTimer);
-    state.toastTimer = setTimeout(() => {
-      if (typeof toast.hidePopover === "function") {
-        try { toast.hidePopover(); } catch { /* ignore */ }
-      }
-      toast.hidden = true;
-    }, 4200);
+    state.toastTimer = setTimeout(() => hideToast(), 4200);
+  }
+
+  function hideToast() {
+    const toast = $("#toast");
+    clearTimeout(state.toastTimer);
+    if (typeof toast.hidePopover === "function") {
+      try { toast.hidePopover(); } catch { /* ignore */ }
+    }
+    toast.hidden = true;
   }
 
   function bindBackdropClose(dialog) {
@@ -169,8 +268,9 @@
     }
   }
 
-  function elapsedLabel(createdAtMs) {
-    const seconds = Math.max(0, Math.floor((Date.now() - createdAtMs) / 1000));
+  function elapsedLabel(createdAtMs, endAtMs = null) {
+    const now = Number.isFinite(endAtMs) ? endAtMs : Date.now();
+    const seconds = Math.max(0, Math.floor((now - createdAtMs) / 1000));
     const hours = Math.floor(seconds / 3600);
     const minutes = Math.floor((seconds % 3600) / 60);
     const remainder = seconds % 60;
@@ -188,7 +288,8 @@
       elapsed.removeAttribute("aria-label");
       return;
     }
-    const label = elapsedLabel(activity.createdAtMs);
+    const active = ["opening", "submitting", "queued", "running", "reconnecting"].includes(activity.status);
+    const label = elapsedLabel(activity.createdAtMs, active ? null : activity.updatedAtMs);
     elapsed.textContent = label;
     elapsed.setAttribute("aria-label", label);
     elapsed.hidden = false;
@@ -202,6 +303,7 @@
       state.activity = null;
       panel.hidden = true;
       document.body.classList.remove("has-activity");
+      syncDocumentTitle();
       return;
     }
 
@@ -212,7 +314,11 @@
     const createdAtMs = Number.isFinite(parsedCreatedAt)
       ? parsedCreatedAt
       : sameActivity ? previous.createdAtMs : null;
-    const activity = { ...(sameActivity ? previous : {}), ...next, epoch, createdAtMs };
+    const parsedUpdatedAt = next.updatedAt ? Date.parse(next.updatedAt) : NaN;
+    const updatedAtMs = Number.isFinite(parsedUpdatedAt)
+      ? parsedUpdatedAt
+      : sameActivity ? previous.updatedAtMs : null;
+    const activity = { ...(sameActivity ? previous : {}), ...next, epoch, createdAtMs, updatedAtMs };
     state.activity = activity;
 
     panel.className = "activity-panel is-" + activity.status;
@@ -251,6 +357,7 @@
       }, 1000);
     }
     if (!active) stopActivityTimer();
+    syncDocumentTitle();
   }
 
   function setOperationActivity(operation, projectId, epoch) {
@@ -287,6 +394,21 @@
       if (operation.status === "running") detail = operation.stage === "saving" ? "Writing the new version." : "Checking the recolored page in the browser.";
       else if (operation.status === "succeeded") detail = "Saved as a new version.";
     }
+    if (operation.kind === "source_edit") {
+      title = { queued: "Queued · code edit", running: "Saving code edit", succeeded: "Code edit saved", interrupted: "Code edit interrupted" }[operation.status] || "Code edit failed";
+      if (operation.status === "running") detail = operation.stage === "saving" ? "Publishing the edited HTML as a child version." : "Checking the edited page in the browser.";
+      else if (operation.status === "succeeded") detail = "Saved as a new version with zero model calls.";
+    }
+    if (operation.kind === "fork") {
+      title = { queued: "Queued · branch fork", running: "Forking branch", succeeded: "Branch ready", interrupted: "Fork interrupted" }[operation.status] || "Fork failed";
+      if (operation.status === "running") detail = operation.stage === "saving" ? "Saving forked direction and version." : "Preparing the forked branch.";
+      else if (operation.status === "succeeded") detail = "Forked into a new direction lane.";
+    }
+    if (operation.kind === "remix") {
+      title = { queued: "Queued · synthesis", running: "Synthesizing hybrid direction", succeeded: "Hybrid direction ready", interrupted: "Synthesis interrupted" }[operation.status] || "Synthesis failed";
+      if (operation.status === "running") detail = "Cross-pollinating the two selected directions.";
+      else if (operation.status === "succeeded") detail = "Ready to build from the directions grid.";
+    }
     setActivity({
       key: "operation:" + projectId + ":" + operation.id,
       operationId: operation.id,
@@ -294,6 +416,7 @@
       title,
       detail,
       createdAt: operation.created_at || null,
+      updatedAt: operation.updated_at || null,
     }, epoch);
     if (epoch === state.viewEpoch) updateBuildView(operation);
   }
@@ -360,6 +483,58 @@
       + (stalled ? " · no data for " + Math.round(progress.idle) + "s" : "");
   }
 
+  const PARTIAL_DRAFT_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; form-action 'none'; base-uri 'none'";
+
+  function sanitizePartialDraftHtml(rawCode) {
+    const doc = new DOMParser().parseFromString(String(rawCode || ""), "text/html");
+    const out = document.implementation.createHTMLDocument("");
+    for (const attr of doc.documentElement.attributes) {
+      if (!attr.name.toLowerCase().startsWith("on")) out.documentElement.setAttribute(attr.name, attr.value);
+    }
+    for (const attr of doc.body.attributes) {
+      if (!attr.name.toLowerCase().startsWith("on")) out.body.setAttribute(attr.name, attr.value);
+    }
+    const meta = out.createElement("meta");
+    meta.httpEquiv = "Content-Security-Policy";
+    meta.content = PARTIAL_DRAFT_CSP;
+    const rawStyle = Array.from(doc.querySelectorAll("style"), (s) => s.textContent || "").join("\n")
+      .replace(/@import\b[^;]*;?/gi, "")
+      .replace(/\burl\(\s*(['"]?)(?!data:|#)[^)]*\1\s*\)/gi, "none");
+    const style = out.createElement("style");
+    style.textContent = rawStyle;
+    out.head.append(meta, style);
+    for (const child of doc.body.childNodes) out.body.append(out.importNode(child, true));
+    for (const elNode of out.body.querySelectorAll("script, link, base, meta, form, iframe, frame, object, embed, portal, applet, audio, video, source, track")) {
+      elNode.remove();
+    }
+    for (const elNode of out.body.querySelectorAll("*")) {
+      for (const attr of [...elNode.attributes]) {
+        const lower = attr.name.toLowerCase();
+        const val = (attr.value || "").trim();
+        if (lower.startsWith("on") || ["srcset", "poster", "ping", "action", "formaction", "background", "xlink:href"].includes(lower)) {
+          elNode.removeAttribute(attr.name);
+        } else if (lower === "href" && !val.startsWith("#") && !val.toLowerCase().startsWith("data:")) {
+          elNode.removeAttribute(attr.name);
+        } else if (lower === "style") {
+          elNode.setAttribute("style", val.replace(/\burl\(\s*(['"]?)(?!data:|#)[^)]*\1\s*\)/gi, "none"));
+        }
+      }
+      if (elNode.tagName === "IMG") {
+        const src = (elNode.getAttribute("src") || "").trim();
+        if (!src.toLowerCase().startsWith("data:")) {
+          const stand = out.createElement("div");
+          stand.textContent = "img · loads after the build";
+          stand.setAttribute(
+            "style",
+            "display:grid;place-items:center;min-height:96px;width:100%;border:1px dashed #9a9a90;background:#efede6;color:#5f6962;font:12px system-ui,sans-serif"
+          );
+          elNode.replaceWith(stand);
+        }
+      }
+    }
+    return "<!doctype html>" + out.documentElement.outerHTML;
+  }
+
   async function pullBuildDraft(build) {
     if (build.fetching) return;
     build.fetching = true;
@@ -378,7 +553,7 @@
       const now = Date.now();
       if (state.buildTab === "preview" && now - build.lastPreview > 4000 && build.code) {
         build.lastPreview = now;
-        $("#build-preview").srcdoc = build.code;
+        $("#build-preview").srcdoc = sanitizePartialDraftHtml(build.code);
       }
     } catch {
       // The draft view is optional. The next poll tries again.
@@ -407,7 +582,7 @@
 
   function updateBuildView(operation) {
     if (operation.kind === "directions") updateDirectionStream(operation);
-    if (["directions", "skill", "theme"].includes(operation.kind) || operation.status !== "running") {
+    if (["directions", "skill", "theme", "source_edit", "remix"].includes(operation.kind) || operation.status !== "running") {
       if (state.build && state.build.board && state.build.id === operation.id && operation.status !== "queued") {
         state.board.stop(operation.status === "succeeded" ? "done" : "failed");
       }
@@ -416,7 +591,7 @@
     }
     if (!state.build || state.build.id !== operation.id) {
       resetBuildView();
-      state.build = { id: operation.id, acc: {}, current: null, since: 0, serial: 0, code: "", fetching: false, lastPreview: 0, board: ["prototype", "refine"].includes(operation.kind), thinking: "", thinkSerial: 0, thinkFetching: false };
+      state.build = { id: operation.id, acc: {}, current: null, since: 0, serial: 0, code: "", fetching: false, lastPreview: 0, board: ["prototype", "refine", "fork"].includes(operation.kind), thinking: "", thinkSerial: 0, thinkFetching: false };
       if (state.build.board) startBoard(operation);
     }
     const build = state.build;
@@ -465,7 +640,7 @@
     state.boardActive = true;
     state.showDirections = false;
     syncView();
-    for (const id of ["preview-empty", "preview-panel", "source-panel", "canvas-actions", "canvas-meta", "sandbox-note", "preview-error"]) {
+    for (const id of ["preview-empty", "preview-panel", "compare-panel", "source-panel", "canvas-actions", "canvas-meta", "sandbox-note", "preview-error"]) {
       $("#" + id).hidden = true;
     }
     $("#board-panel").hidden = false;
@@ -535,7 +710,7 @@
       $("#build-preview").hidden = tab !== "preview";
       if (tab === "preview" && state.build) {
         state.build.lastPreview = Date.now();
-        $("#build-preview").srcdoc = state.build.code;
+        $("#build-preview").srcdoc = sanitizePartialDraftHtml(state.build.code);
       }
     };
     $("#build-tab-code").addEventListener("click", () => showTab("code"));
@@ -606,6 +781,8 @@
       count.textContent = running ? "…" : (revs ? revs + "v" : "—");
       count.title = running ? "Work in progress" : (revs + (revs === 1 ? " version" : " versions"));
       button.append(pin, name, count);
+      button.addEventListener("pointerenter", () => prefetchProject(project.id));
+      button.addEventListener("focus", () => prefetchProject(project.id));
       button.addEventListener("click", () => openProject(project.id));
       nav.append(button);
     }
@@ -618,6 +795,8 @@
     $("#recent-wrap").hidden = state.projects.length === 0;
     for (const project of state.projects.slice(0, 6)) {
       const recent = makeButton("project-list-item", "", () => openProject(project.id));
+      recent.addEventListener("pointerenter", () => prefetchProject(project.id));
+      recent.addEventListener("focus", () => prefetchProject(project.id));
       const recentName = document.createElement("span");
       recentName.className = "project-name";
       recentName.textContent = project.title;
@@ -635,9 +814,28 @@
 
   function drawDirections() {
     const grid = $("#directions-grid");
+    const toolsBar = $("#directions-tools");
+    const cmpDirsBtn = $("#compare-directions-btn");
+    const remixBar = $("#remix-bar");
     grid.replaceChildren();
-    const result = state.project && state.project.latest_directions;
-    if (!result || !Array.isArray(result.directions) || result.directions.length === 0) {
+    const project = state.project;
+    const result = project && project.latest_directions;
+    const dirs = (result && Array.isArray(result.directions)) ? result.directions : [];
+    const unbuiltOriginAlts = (project && Array.isArray(project.alternatives) ? project.alternatives : [])
+      .filter((alt) => alt.origin && (!alt.revisions || alt.revisions.length === 0) && !["generating", "failed", "interrupted"].includes(alt.status));
+    const builtAlts = (project && Array.isArray(project.alternatives) ? project.alternatives : [])
+      .filter((alt) => Array.isArray(alt.revisions) && alt.revisions.length > 0);
+
+    if (toolsBar) {
+      const totalDirs = dirs.length + (project && project.alternatives ? project.alternatives.length : 0);
+      toolsBar.hidden = totalDirs < 2;
+    }
+    if (cmpDirsBtn) cmpDirsBtn.hidden = builtAlts.length < 2;
+    if (remixBar && !remixBar.hidden && window.StudioLineage) {
+      window.StudioLineage.mountRemix(remixBar, { project, onSubmitRemix: submitDirectionRemix });
+    }
+
+    if (dirs.length === 0 && unbuiltOriginAlts.length === 0) {
       const empty = document.createElement("div");
       empty.className = "direction-empty";
       const number = document.createElement("span");
@@ -650,13 +848,25 @@
       grid.append(empty);
       return;
     }
-    const operationId = state.project.latest_directions_operation_id;
-    for (const direction of result.directions) grid.append(directionCard(direction, operationId));
+    for (const alt of unbuiltOriginAlts) {
+      grid.append(directionCard(alt.direction, null, alt));
+    }
+    const operationId = project.latest_directions_operation_id;
+    for (const direction of dirs) grid.append(directionCard(direction, operationId, null));
   }
 
-  function directionCard(direction, operationId) {
+  function directionCard(direction, operationId, unbuiltAlt = null) {
     const card = document.createElement("article");
     card.className = "direction-card";
+    if (unbuiltAlt && unbuiltAlt.origin && window.StudioLineage) {
+      const badgeTxt = window.StudioLineage.originBadgeText(unbuiltAlt.origin);
+      if (badgeTxt) {
+        const ob = document.createElement("span");
+        ob.className = "card-origin-badge";
+        ob.textContent = badgeTxt;
+        card.append(ob);
+      }
+    }
     const axis = document.createElement("span");
     axis.className = "card-axis";
     axis.textContent = direction.axis;
@@ -708,7 +918,16 @@
     inference.textContent = "Behavior assumption · inferred: " + direction.behavior_assumption;
     const footer = document.createElement("div");
     footer.className = "card-footer";
-    if (operationId) {
+    if (unbuiltAlt) {
+      const choose = makeButton("card-choose", "", () => retryAlternative(unbuiltAlt.id));
+      const text = document.createElement("span");
+      text.textContent = "Build this";
+      const arrow = document.createElement("span");
+      arrow.textContent = "↗";
+      arrow.setAttribute("aria-hidden", "true");
+      choose.append(text, arrow);
+      footer.append(choose);
+    } else if (operationId) {
       const choose = makeButton("card-choose", "", () => chooseDirection(operationId, direction.id));
       const text = document.createElement("span");
       text.textContent = "Build this";
@@ -722,9 +941,16 @@
           && Array.isArray(alt.revisions) && alt.revisions.length > 0
       );
       if (builtAlt) {
-        const badge = document.createElement("span");
+        const badge = document.createElement("button");
+        badge.type = "button";
         badge.className = "card-built-badge";
         badge.textContent = "Built · " + builtAlt.revisions.length + "v";
+        badge.title = "Open latest built prototype";
+        badge.addEventListener("click", (event) => {
+          event.stopPropagation();
+          const latest = builtAlt.revisions[0];
+          if (latest) openRevision(latest.id, false);
+        });
         footer.append(badge);
       }
     } else {
@@ -780,90 +1006,19 @@
     }
     wrap.hidden = false;
     $("#history-count").textContent = String(project.alternatives.length).padStart(2, "0");
-    if (project.alternatives.length === 0) {
-      const empty = document.createElement("p");
-      empty.className = "history-empty";
-      empty.textContent = "Choose a direction to begin a path.";
-      list.append(empty);
-      return;
-    }
-    const retryable = new Map();
-    for (const operation of project.operations || []) {
-      if (operation.kind === "prototype" && ["failed", "interrupted"].includes(operation.status) && operation.alternative_id) {
-        retryable.set(operation.alternative_id, operation);
-      }
-    }
-    const failed = [];
-    for (const alternative of project.alternatives) {
-      if (!alternative.revisions.length && retryable.has(alternative.id)) {
-        failed.push(alternative);
-        continue;
-      }
-      const group = document.createElement("details");
-      group.className = "history-alternative";
-      group.open = alternative.id === state.activeAlternativeId || alternative.revisions.length === 0;
-      const heading = document.createElement("summary");
-      heading.className = "history-alt-button";
-      const name = document.createElement("strong");
-      name.textContent = alternative.direction.title;
-      const number = document.createElement("span");
-      number.textContent = alternative.revisions.length ? "v" + alternative.revisions.length : "…";
-      heading.append(name, number);
-      group.append(heading);
-      if (alternative.revisions.length) {
-        const revisions = document.createElement("div");
-        revisions.className = "history-revisions";
-        alternative.revisions.forEach((revision, index) => {
-          const button = makeButton(
-            "history-revision" + (revision.id === state.activeRevisionId ? " active" : ""),
-            "",
-            () => openRevision(revision.id),
-          );
-          const head = document.createElement("span");
-          head.className = "history-revision-head";
-          const version = document.createElement("b");
-          version.textContent = "v" + (alternative.revisions.length - index);
-          const time = document.createElement("time");
-          time.dateTime = revision.created_at;
-          time.textContent = relativeTime(revision.created_at);
-          head.append(version, time);
-          const label = document.createElement("span");
-          label.className = "history-revision-text";
-          label.textContent = revision.instruction ? shortText(revision.instruction, 90) : "Starting prototype";
-          button.append(head, label);
-          if (revision.model) {
-            const model = document.createElement("small");
-            model.textContent = revision.model;
-            button.append(model);
-          }
-          revisions.append(button);
-        });
-        group.append(revisions);
-      } else {
-        const status = document.createElement("p");
-        status.className = "history-state";
-        status.textContent = "Prototype in progress";
-        group.append(status);
-      }
-      list.append(group);
-    }
-    if (failed.length) {
-      const group = document.createElement("details");
-      group.className = "history-failed";
-      const summary = document.createElement("summary");
-      summary.textContent = failed.length + (failed.length === 1 ? " failed attempt" : " failed attempts");
-      group.append(summary);
-      for (const alternative of failed) {
-        const operation = retryable.get(alternative.id);
-        const row = document.createElement("div");
-        row.className = "history-failed-row";
-        const text = document.createElement("span");
-        text.textContent = alternative.direction.title
-          + (operation.status === "interrupted" ? " · stopped after restart" : " · not saved");
-        row.append(text, makeButton("history-retry", "Retry ↗", () => retryAlternative(alternative.id)));
-        group.append(row);
-      }
-      list.append(group);
+    if (window.StudioLineage) {
+      window.StudioLineage.renderHistoryTree(list, {
+        project,
+        activeRevisionId: state.activeRevisionId,
+        activeAlternativeId: state.activeAlternativeId,
+        hooks: {
+          onOpenRevision: (revId) => openRevision(revId, false),
+          onPrefetchRevision: prefetchRevision,
+          onBuildAlternative: retryAlternative,
+          onCompareWith: (revId) => openCompareWith(revId),
+          onOpenMap: (autoForkRevId) => state.lineageMap && state.lineageMap.open(state.project, state.activeRevisionId, autoForkRevId),
+        },
+      });
     }
   }
 
@@ -880,27 +1035,13 @@
   }
 
   function drawProjectAssets() {
+    if (state.assetsStudio) {
+      state.assetsStudio.renderAssetList(state.project, state.revision);
+      return;
+    }
     const list = $("#project-assets-list");
     if (!list) return;
     list.replaceChildren();
-    const assets = state.project && Array.isArray(state.project.assets) ? state.project.assets : [];
-    if (!assets.length) {
-      const empty = document.createElement("li");
-      empty.className = "asset-empty";
-      empty.textContent = "No prototype assets attached yet.";
-      list.append(empty);
-      return;
-    }
-    for (const asset of assets) {
-      const item = document.createElement("li");
-      item.className = "asset-item";
-      const name = document.createElement("strong");
-      name.textContent = asset.name || "Untitled asset";
-      const meta = document.createElement("small");
-      meta.textContent = (asset.media_type || "File") + " · " + formatFileSize(asset.size);
-      item.append(name, meta);
-      list.append(item);
-    }
   }
 
   function assetMediaType(file) {
@@ -1044,6 +1185,8 @@
         : state.revision && !state.showDirections ? "shape" : "pick";
     $("#back-to-canvas").hidden = !state.revision && !state.boardActive;
     if (document.body.dataset.view !== "shape") setFocus(false);
+    syncDocumentTitle();
+    syncAllSliders();
   }
 
   function formatBriefPreview(brief) {
@@ -1069,6 +1212,11 @@
     } else {
       dirBox.hidden = true;
     }
+    if (state.assetsStudio) {
+      state.assetsStudio.renderReferenceStudio(project);
+      state.assetsStudio.renderAssetList(project, state.revision);
+    }
+    if (state.telemetry) state.telemetry.refreshStudyBudget(project.id);
   }
 
   function showProject() {
@@ -1112,47 +1260,48 @@
     }
     detachWatchers();
     const epoch = ++state.viewEpoch;
-    setActivity(null, epoch);
-    setActivity({
-      key: "opening:" + projectId,
-      status: "opening",
-      title: "Opening saved study",
-      detail: "Loading its brief and checking saved work.",
-    }, epoch);
     state.projectId = projectId;
     state.showDirections = false;
     state.boardActive = false;
     loadProjectDrafts();
     setAssetUploadStatus("");
-    state.project = null;
-    state.activeRevisionId = null;
-    state.revision = null;
-    state.activeAlternativeId = null;
     setBusy(false, epoch);
-    setBanner("Opening this study…", false, true, epoch);
-    showProject();
+    savePref("studio-project-id", projectId);
+
+    const cached = state.projectCache.get(projectId) || null;
+    if (cached) {
+      setActivity(null, epoch);
+      setBanner("", false, false, epoch);
+      state.project = cached;
+      state.activeRevisionId = null;
+      state.revision = null;
+      state.activeAlternativeId = null;
+      showProject();
+      if (cached.latest_revision_id) {
+        openRevision(cached.latest_revision_id, false, { projectId, epoch });
+      } else {
+        resetStageEmpty();
+      }
+    } else {
+      setTopProgress(true);
+    }
+
     try {
-      savePref("studio-project-id", projectId);
       const project = await api("/api/projects/" + encodeURIComponent(projectId));
       if (epoch !== state.viewEpoch || state.projectId !== projectId) return;
+      project.assets = Array.isArray(project.assets) ? project.assets : [];
+      cacheSet(state.projectCache, projectId, project, 24);
+      const changedLatest = !cached || project.latest_revision_id !== state.activeRevisionId;
       state.project = project;
-      state.project.assets = Array.isArray(project.assets) ? project.assets : [];
       showProject();
-      $("#board-panel").hidden = true;
-      $("#preview-empty").hidden = false;
-      $("#canvas-actions").hidden = true;
-      $("#canvas-meta").hidden = true;
-      $("#preview-panel").hidden = true;
-      $("#source-panel").hidden = true;
-      $("#refine-section").hidden = true;
-      $("#sandbox-note").hidden = true;
-      $("#preview-error").hidden = true;
-      $("#revision-report").hidden = true;
-      $("#operation-banner").hidden = true;
-      await loadProjects();
+      if (!project.latest_revision_id) {
+        resetStageEmpty();
+        syncRouterUrl(false);
+      }
+      loadProjects().catch(() => {});
       if (epoch !== state.viewEpoch || state.projectId !== projectId) return;
-      if (state.project.latest_revision_id) {
-        await openRevision(state.project.latest_revision_id, false, { projectId, epoch });
+      if (project.latest_revision_id && changedLatest) {
+        await openRevision(project.latest_revision_id, false, { projectId, epoch });
       }
       const saved = readActiveOperation(projectId);
       const operations = state.project.operations || [];
@@ -1176,6 +1325,7 @@
     } catch (error) {
       if (epoch === state.viewEpoch && state.projectId === projectId) {
         if (error.status === 404) {
+          state.projectCache.delete(projectId);
           try { localStorage.removeItem("studio-project-id"); } catch { /* ignore */ }
           showWelcome();
           showToast("That study could not be found.");
@@ -1190,7 +1340,27 @@
         setBanner(error.message, true, false, epoch);
         showToast(error.message);
       }
+    } finally {
+      if (epoch === state.viewEpoch) setTopProgress(false);
     }
+  }
+
+  function resetStageEmpty() {
+    if (state.compare) state.compare.deactivate();
+    if (state.editor) state.editor.deactivate();
+    if (state.stage) state.stage.deactivateMatrix();
+    $("#board-panel").hidden = true;
+    $("#compare-panel").hidden = true;
+    $("#preview-empty").hidden = false;
+    $("#canvas-actions").hidden = true;
+    $("#canvas-meta").hidden = true;
+    $("#preview-panel").hidden = true;
+    $("#source-panel").hidden = true;
+    $("#refine-section").hidden = true;
+    $("#sandbox-note").hidden = true;
+    $("#preview-error").hidden = true;
+    $("#revision-report").hidden = true;
+    $("#operation-banner").hidden = true;
   }
 
   function operationStorageKey(projectId) {
@@ -1210,12 +1380,49 @@
     catch { return null; }
   }
 
+  let frameLoadFallback = null;
+
+  function activeRevisionList() {
+    const alt = state.project && (state.project.alternatives || []).find((a) => a.id === state.activeAlternativeId);
+    return alt && Array.isArray(alt.revisions) ? alt.revisions : [];
+  }
+
+  function updateRevisionStepper() {
+    const stepper = $("#rev-stepper");
+    const revList = activeRevisionList();
+    const revIdx = revList.findIndex((r) => r.id === state.activeRevisionId);
+    if (!stepper || revList.length < 2 || revIdx < 0) {
+      if (stepper) stepper.hidden = true;
+      return;
+    }
+    const vNum = revList.length - revIdx;
+    stepper.hidden = false;
+    $("#rev-pos").textContent = "v" + vNum + "/" + revList.length;
+    $("#rev-prev").disabled = revIdx >= revList.length - 1;
+    $("#rev-next").disabled = revIdx <= 0;
+    if (revList[revIdx + 1]) prefetchRevision(revList[revIdx + 1].id);
+    if (revList[revIdx - 1]) prefetchRevision(revList[revIdx - 1].id);
+  }
+
+  function stepRevision(delta) {
+    // delta = -1 -> older (higher index); delta = +1 -> newer (lower index)
+    const revList = activeRevisionList();
+    const revIdx = revList.findIndex((r) => r.id === state.activeRevisionId);
+    if (revIdx < 0) return;
+    const nextIdx = revIdx - delta;
+    if (nextIdx < 0 || nextIdx >= revList.length) return;
+    openRevision(revList[nextIdx].id, false);
+  }
+
   async function openRevision(revisionId, refreshHistory = true, expected = null) {
     const projectId = expected ? expected.projectId : state.projectId;
     const epoch = expected ? expected.epoch : state.viewEpoch;
     const isCurrent = () => epoch === state.viewEpoch && projectId === state.projectId;
+    const cached = state.revisionCache.get(revisionId) || null;
+    if (!cached) setTopProgress(true);
     try {
-      const revision = await api("/api/revisions/" + encodeURIComponent(revisionId));
+      const revision = cached || await api("/api/revisions/" + encodeURIComponent(revisionId));
+      cacheSet(state.revisionCache, revision.id, revision, 40);
       if (!isCurrent()) return;
       state.revision = revision;
       state.activeRevisionId = revision.id;
@@ -1238,20 +1445,34 @@
       $("#preview-error").hidden = true;
       drawRevisionReport(revision);
       renderSuggestions(revision);
-      const alt = state.project && (state.project.alternatives || []).find((a) => a.id === revision.alternative_id);
-      const revList = alt && Array.isArray(alt.revisions) ? alt.revisions : [];
+      const revList = activeRevisionList();
       const revIdx = revList.findIndex((r) => r.id === revision.id);
       const vNum = revIdx >= 0 ? revList.length - revIdx : null;
-      const vPrefix = vNum ? "v" + vNum + " · " : "";
+      const showStepper = revList.length >= 2 && revIdx >= 0;
+      const vPrefix = !showStepper && vNum ? "v" + vNum + " · " : "";
       $("#revision-label").textContent = shortText(
         vPrefix + (revision.instruction ? revision.instruction : "Starting prototype"),
         76,
       );
+      $("#revision-label").title = revision.instruction || "Starting prototype";
+      updateRevisionStepper();
       $("#revision-model").textContent = revision.model
         || (String(revision.instruction || "").startsWith("Colors:") ? "Color edit" : "Local edit");
+      if (state.telemetry) state.telemetry.renderUsageChip(revision);
+      const isBranchPoint = Boolean(window.StudioLineage && window.StudioLineage.hasChildren(state.project, revision.id));
+      const branchCue = $("#branch-cue");
+      if (branchCue) {
+        branchCue.hidden = !isBranchPoint;
+        branchCue.textContent = isBranchPoint
+          ? "⑂ Viewing an earlier version — applying a change creates a parallel branch alongside newer versions."
+          : "";
+      }
       const rawHtml = revision.source_html || "";
       $("#source-code").textContent = rawHtml;
       $("#source-code").dataset.lit = "";
+      if (state.editor) state.editor.loadRevision(revision);
+      if (state.assetsStudio && state.project) state.assetsStudio.renderAssetList(state.project, revision);
+      if (state.clearSourceSearch) state.clearSourceSearch();
       const sizeEl = $("#source-size");
       if (sizeEl) {
         const kb = (new Blob([rawHtml]).size / 1024).toFixed(1);
@@ -1261,25 +1482,43 @@
       if (!$("#source-panel").hidden) highlightSource();
       clearTargets();
       if (state.setInspecting) state.setInspecting(false);
-      $("#prototype-frame").src = revision.preview_url + "?v=" + encodeURIComponent(revision.created_at);
+      const frame = $("#prototype-frame");
+      const wrap = $("#preview-frame-wrap");
+      const nextSrc = revision.preview_url + "?v=" + encodeURIComponent(revision.created_at);
+      if (frame.getAttribute("src") !== nextSrc) {
+        wrap.classList.add("is-loading");
+        clearTimeout(frameLoadFallback);
+        frameLoadFallback = setTimeout(() => wrap.classList.remove("is-loading"), 2500);
+        frame.src = nextSrc;
+      }
       $("#export-link").href = revision.export_url;
       state.review = null;
       $("#review-chip").hidden = true;
       loadReview(revision.id);
-      switchView("preview");
-      if (refreshHistory && state.projectId) {
+      if (state.stage && state.stage.isMatrixActive()) {
+        state.stage.activateMatrix(revision);
+      }
+      switchView(state.canvasView === "compare" ? "compare" : "preview");
+      const knownInProject = revIdx >= 0;
+      if (refreshHistory && !knownInProject && state.projectId) {
         const refreshed = await api("/api/projects/" + encodeURIComponent(projectId));
         if (!isCurrent()) return;
+        refreshed.assets = Array.isArray(refreshed.assets) ? refreshed.assets : [];
+        cacheSet(state.projectCache, projectId, refreshed, 24);
         state.project = refreshed;
         showProject();
+        updateRevisionStepper();
       }
       if (!isCurrent()) return;
       drawHistory();
+      syncRouterUrl(false);
       if (window.matchMedia("(max-width: 820px)").matches) {
         $("#prototype-title").scrollIntoView({ block: "start", behavior: "smooth" });
       }
     } catch (error) {
       if (isCurrent()) showToast(error.message);
+    } finally {
+      if (!cached && isCurrent()) setTopProgress(false);
     }
   }
 
@@ -1347,6 +1586,7 @@
       form.reset();
       $("#upload-name").textContent = "＋ Reference image";
       $("#initial-assets-name").textContent = "＋ Files";
+      updateReferencePreview(null);
       await openProject(createdProject.id);
       await requestDirections("");
     } catch (error) {
@@ -1442,6 +1682,7 @@
       return await watchOperation(operation);
     } catch (error) {
       setBusy(false, epoch);
+      const handledBudget = state.telemetry && state.telemetry.handleBudgetError(error);
       setActivity({
         key: "request-failed:" + projectId + ":" + hashText(slot),
         status: "failed",
@@ -1449,7 +1690,7 @@
         detail: error.message,
       }, epoch);
       setBanner(error.message, true, false, epoch);
-      if (epoch === state.viewEpoch && projectId === state.projectId) showToast(error.message);
+      if (!handledBudget && epoch === state.viewEpoch && projectId === state.projectId) showToast(error.message);
       return null;
     }
   }
@@ -1591,11 +1832,34 @@
           clearIdempotencyKey(slot);
           setBusy(false, epoch);
           if (operation.status !== "succeeded") {
+            const errCode = operation.error_code || (operation.result && operation.result.error_code);
+            if (errCode && state.telemetry) {
+              state.telemetry.handleBudgetError({
+                code: errCode,
+                scope: operation.result && operation.result.scope,
+                limit_usd_micros: operation.result && operation.result.limit_usd_micros,
+                available_usd_micros: operation.result && operation.result.available_usd_micros,
+                detail: operation.error || "",
+              });
+            }
             setBanner(
               operation.error || "This operation stopped before a result was saved.", true, false, epoch,
               operation.has_partial ? "/api/operations/" + encodeURIComponent(operationId) + "/partial" : null,
             );
             await reloadProjectAfterOperation(projectId, epoch);
+            return operation;
+          }
+          if (state.router) {
+            state.router.broadcast("study-changed", {
+              projectId,
+              revisionId: (operation.result && operation.result.revision_id) || null,
+            });
+          }
+          if (kind === "remix") {
+            setBanner("Hybrid direction synthesized. Click Build this on the card to generate it.", false, false, epoch);
+            await reloadProjectAfterOperation(projectId, epoch);
+            state.showDirections = true;
+            syncView();
             return operation;
           }
           setBanner(kind === "directions" ? "Three directions are saved. Choose one to make it runnable."
@@ -1641,6 +1905,8 @@
     if (epoch !== state.viewEpoch || projectId !== state.projectId) return;
     const project = await api("/api/projects/" + encodeURIComponent(projectId));
     if (epoch !== state.viewEpoch || projectId !== state.projectId) return;
+    project.assets = Array.isArray(project.assets) ? project.assets : [];
+    cacheSet(state.projectCache, projectId, project, 24);
     state.project = project;
     showProject();
   }
@@ -1673,19 +1939,31 @@
         const button = document.createElement("button");
         button.type = "button";
         button.className = "next-step";
+        button.dataset.kind = String(suggestion.kind || "").toLowerCase();
         button.disabled = state.busy;
+        button.title = "Click to apply · Shift+Click to edit first";
+        const head = document.createElement("span");
+        head.className = "next-step-head";
         const kind = document.createElement("span");
         kind.className = "next-step-kind";
         kind.textContent = suggestion.kind;
+        const hint = document.createElement("span");
+        hint.className = "next-step-fill-hint";
+        hint.textContent = "⇧Click to edit";
+        head.append(kind, hint);
         const title = document.createElement("b");
         title.textContent = suggestion.title;
         const change = document.createElement("span");
         change.textContent = suggestion.change;
-        button.append(kind, title, change);
-        button.addEventListener("click", () => chooseSuggestion(suggestion));
+        button.append(head, title, change);
+        button.addEventListener("click", (event) => chooseSuggestion(suggestion, event.shiftKey));
         item.append(button);
         return item;
       }));
+      return;
+    }
+    if (revision.suggestions_status === "disabled") {
+      retry.hidden = false;
       return;
     }
     if (revision.suggestions_error) {
@@ -1703,6 +1981,7 @@
         const revision = await api("/api/revisions/" + encodeURIComponent(revisionId));
         if (token !== state.suggestToken) return;
         if (revision.suggestions_status !== "pending") {
+          cacheSet(state.revisionCache, revision.id, revision, 40);
           state.revision = revision;
           renderSuggestions(revision);
           return;
@@ -1724,10 +2003,17 @@
     }
   }
 
-  function chooseSuggestion(suggestion) {
+  function chooseSuggestion(suggestion, editOnly = false) {
     if (state.busy) return;
     clearTargets();
     setField($("#refine-instruction"), suggestion.change);
+    if (editOnly) {
+      const field = $("#refine-instruction");
+      fitField(field);
+      field.focus();
+      field.setSelectionRange(field.value.length, field.value.length);
+      return;
+    }
     $("#refine-form").requestSubmit();
   }
 
@@ -1773,7 +2059,11 @@
     state.activeAlternativeId = null;
     state.showDirections = false;
     try { localStorage.removeItem("studio-project-id"); } catch { /* ignore */ }
+    if (state.compare) state.compare.deactivate();
+    if (state.editor) state.editor.deactivate();
+    if (state.stage) state.stage.deactivateMatrix();
     syncView();
+    syncRouterUrl(false);
     $("#welcome-view").hidden = false;
     $("#project-view").hidden = true;
     drawHistory();
@@ -1965,28 +2255,43 @@
     };
   }
 
+  function unchangedProfileForModels() {
+    const snap = state.selectedProfileSnapshot;
+    if (!snap || !snap.id) return null;
+    if ($("#provider-url").value.trim() !== snap.provider_url) return null;
+    if ($("#provider-key").value.trim() || state.clearKeyNext) return null;
+    return snap.id;
+  }
+
+  function unchangedProfileForTest() {
+    const profId = unchangedProfileForModels();
+    if (!profId) return null;
+    if (selectedModel() !== state.selectedProfileSnapshot.model) return null;
+    return profId;
+  }
+
   async function loadProviderModels(forceRefresh = false) {
     const url = $("#provider-url").value.trim();
     const hint = $("#provider-model-hint");
     const urlHint = $("#provider-url-hint");
     const refreshBtn = $("#refresh-models");
+    const profileId = unchangedProfileForModels();
     state.providerModels = [];
     fillModelList();
     urlHint.hidden = true;
-    hint.textContent = url ? "Loading this provider's models…" : "";
-    if (!url) return;
+    hint.textContent = (url || profileId) ? "Loading this provider's models…" : "";
+    if (!url && !profileId) return;
     if (refreshBtn) refreshBtn.disabled = true;
     let result;
     try {
       const key = $("#provider-key").value.trim();
+      const reqBody = profileId
+        ? { profile_id: profileId, refresh: Boolean(forceRefresh) }
+        : { provider_url: url, api_key: key || null, refresh: Boolean(forceRefresh) };
       result = await api("/api/provider-models", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          provider_url: url,
-          api_key: key || null,
-          refresh: Boolean(forceRefresh),
-        }),
+        body: JSON.stringify(reqBody),
       });
     } catch (error) {
       result = { models: [], error: error.message };
@@ -2029,6 +2334,7 @@
   }
 
   function selectPreset() {
+    state.selectedProfileSnapshot = null;
     const preset = presetById($("#provider-preset").value);
     if (preset && preset.url) $("#provider-url").value = preset.url;
     if (preset && preset.models.length && !preset.models.includes(selectedModel())) {
@@ -2039,6 +2345,7 @@
   }
 
   function fillSettingsForm() {
+    state.selectedProfileSnapshot = null;
     const presets = state.settings.presets || [];
     $("#provider-preset").replaceChildren(...presets.map((preset) => new Option(preset.label, preset.id)));
     const savedUrl = state.settings.provider_url || "";
@@ -2073,7 +2380,9 @@
     $("#auto-repair").checked = state.settings.auto_repair !== false;
     $("#review-enabled").checked = state.settings.review_enabled !== false;
     $("#auto-improve").checked = Boolean(state.settings.auto_improve);
+    if ($("#auto-suggestions")) $("#auto-suggestions").checked = state.settings.auto_suggestions !== false;
     $("#review-model").value = state.settings.review_model || "";
+    syncMultiplierNotice();
     $("#settings-warning").textContent = state.settings.configuration_error || "";
     $("#settings-error").hidden = true;
     $("#settings-test-result").hidden = true;
@@ -2083,19 +2392,43 @@
   }
 
   async function openSettings() {
+    const dialog = $("#settings-dialog");
+    const refreshTelemetryUI = () => {
+      if (state.telemetry) {
+        state.telemetry.refreshProfiles();
+        state.telemetry.refreshDailyBudget();
+      }
+    };
+    if (state.settings && Array.isArray(state.settings.presets) && state.settings.presets.length) {
+      fillSettingsForm();
+      if (!dialog.open) dialog.showModal();
+      loadProviderModels(false);
+      loadHealthStatus();
+      refreshTelemetryUI();
+      const beforeUrl = $("#provider-url").value;
+      const beforeModel = $("#provider-model").value;
+      await loadSettings();
+      if (dialog.open && $("#provider-url").value === beforeUrl && $("#provider-model").value === beforeModel) {
+        $("#key-state").textContent = state.settings.key_configured ? "Saved on this machine" : "Not configured";
+        $("#clear-key-button").disabled = !state.settings.key_configured;
+      }
+      return;
+    }
     await loadSettings();
     fillSettingsForm();
-    $("#settings-dialog").showModal();
+    if (!dialog.open) dialog.showModal();
     loadProviderModels(false);
     loadHealthStatus();
+    refreshTelemetryUI();
   }
 
   async function testSettingsConnection() {
     const button = $("#test-settings-button");
     const box = $("#settings-test-result");
+    const profileId = unchangedProfileForTest();
     const url = $("#provider-url").value.trim();
     const model = selectedModel();
-    if (!url || !model) {
+    if (!profileId && (!url || !model)) {
       box.textContent = "Enter both an endpoint URL and a model ID before testing.";
       box.classList.add("is-error");
       box.hidden = false;
@@ -2104,17 +2437,22 @@
     button.disabled = true;
     button.textContent = "Testing…";
     box.classList.remove("is-error");
-    box.textContent = "Sending a minimal probe to " + model + "…";
+    box.textContent = "Sending a minimal probe to " + (model || "profile") + "…";
     box.hidden = false;
     try {
-      const body = {
-        provider_url: url,
-        model,
-        clear_api_key: state.clearKeyNext,
-        request_timeout: Math.min(60, Number.parseInt($("#request-timeout").value, 10) || 30),
-      };
-      const key = $("#provider-key").value;
-      if (key) body.api_key = key;
+      let body;
+      if (profileId) {
+        body = { profile_id: profileId };
+      } else {
+        body = {
+          provider_url: url,
+          model,
+          clear_api_key: state.clearKeyNext,
+          request_timeout: Math.min(60, Number.parseInt($("#request-timeout").value, 10) || 30),
+        };
+        const key = $("#provider-key").value;
+        if (key) body.api_key = key;
+      }
       const result = await api("/api/settings/test", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -2128,6 +2466,7 @@
         box.textContent = result.error || "Connection test failed.";
       }
     } catch (error) {
+      if (state.telemetry) state.telemetry.handleBudgetError(error);
       box.classList.add("is-error");
       box.textContent = error.message;
     } finally {
@@ -2148,6 +2487,7 @@
       auto_repair: $("#auto-repair").checked,
       review_enabled: $("#review-enabled").checked,
       auto_improve: $("#auto-improve").checked,
+      auto_suggestions: $("#auto-suggestions") ? $("#auto-suggestions").checked : true,
       review_model: $("#review-model").value.trim(),
       clear_api_key: state.clearKeyNext,
     };
@@ -2161,6 +2501,7 @@
       });
       fillSettingsForm();
       modeBadge();
+      if (state.router) state.router.broadcast("settings-changed");
       $("#settings-dialog").close();
       showToast("Provider settings saved on this machine.");
       if (state.project) showProject();
@@ -2177,22 +2518,109 @@
     code.dataset.lit = "1";
   }
 
-  function switchView(view) {
-    for (const name of ["preview", "source", "board"]) {
+  function syncMultiplierNotice() {
+    if (!state.telemetry) return;
+    state.telemetry.updateMultiplierHint({
+      autoRepair: $("#auto-repair") && $("#auto-repair").checked,
+      reviewEnabled: $("#review-enabled") && $("#review-enabled").checked,
+      autoImprove: $("#auto-improve") && $("#auto-improve").checked,
+      autoSuggestions: !$("#auto-suggestions") || $("#auto-suggestions").checked,
+    });
+  }
+
+  function syncRouterUrl(replace = false) {
+    if (!state.router) return;
+    state.router.syncUrl({
+      projectId: state.projectId,
+      revisionId: state.activeRevisionId,
+      showDirections: state.showDirections,
+      canvasView: state.canvasView,
+      viewportMode: state.viewportMode,
+      compareAgainst: state.compareAgainst,
+    }, replace);
+  }
+
+  function openCompareWith(againstRevisionId = null, initialMode = null) {
+    if (!state.project) return;
+    state.showDirections = false;
+    state.compareAgainst = againstRevisionId;
+    syncView();
+    switchView("compare", { againstRevisionId, initialMode });
+  }
+
+  function switchView(view, opts = {}) {
+    state.canvasView = view;
+    for (const name of ["preview", "compare", "source", "board"]) {
       $("#" + name + "-panel").hidden = name !== view;
       $("#" + name + "-tab").classList.toggle("active", name === view);
       $("#" + name + "-tab").setAttribute("aria-selected", String(name === view));
     }
+    if (view !== "compare" && state.compare) state.compare.deactivate();
+    if (view !== "source" && state.editor) state.editor.deactivate();
+    if (view !== "preview" && state.stage && state.stage.isMatrixActive()) state.stage.deactivateMatrix();
+
     const isPreview = view === "preview";
+    const isMatrix = isPreview && state.viewportMode === "matrix";
     $("#viewport-controls").hidden = !isPreview;
-    $("#zoom-controls").hidden = !isPreview;
-    $("#inspect-toggle").hidden = !isPreview;
-    if (!isPreview && state.setInspecting) state.setInspecting(false);
-    if (isPreview && state.refitPreview) requestAnimationFrame(() => state.refitPreview());
+    $("#zoom-controls").hidden = !isPreview || isMatrix;
+    $("#inspect-toggle").hidden = !isPreview || isMatrix;
+    if ((!isPreview || isMatrix) && state.setInspecting) state.setInspecting(false);
+    if (isPreview) {
+      if (isMatrix && state.stage && state.revision) {
+        $("#preview-zoom").hidden = true;
+        state.stage.activateMatrix(state.revision);
+      } else {
+        $("#preview-zoom").hidden = false;
+        if (state.refitPreview) requestAnimationFrame(() => state.refitPreview());
+      }
+    }
+    if (view === "compare" && state.compare && state.project) {
+      state.compare.open({
+        projectData: state.project,
+        currentRevisionId: state.activeRevisionId,
+        againstRevisionId: opts.againstRevisionId !== undefined ? opts.againstRevisionId : state.compareAgainst,
+        initialMode: opts.initialMode || null,
+      });
+    }
     if (view === "source") highlightSource();
     if (view === "board" && state.revision) {
       state.board.showSaved(boardMeta(state.revision.alternative_id), state.revision.source_html);
       requestAnimationFrame(() => state.board.refit());
+    }
+    syncAllSliders();
+    syncRouterUrl(true);
+  }
+
+  function updateReferencePreview(file) {
+    const chip = $("#ref-preview-chip");
+    const thumb = $("#ref-preview-thumb");
+    const label = $("#ref-preview-label");
+    if (state.refPreviewUrl) {
+      URL.revokeObjectURL(state.refPreviewUrl);
+      state.refPreviewUrl = null;
+    }
+    if (!file) {
+      chip.hidden = true;
+      thumb.removeAttribute("src");
+      $("#upload-name").textContent = "＋ Reference image";
+      return;
+    }
+    $("#upload-name").textContent = file.name;
+    label.textContent = file.name + " · " + formatFileSize(file.size);
+    state.refPreviewUrl = URL.createObjectURL(file);
+    thumb.src = state.refPreviewUrl;
+    chip.hidden = false;
+  }
+
+  function assignFileToInput(input, files) {
+    try {
+      const dt = new DataTransfer();
+      for (const f of files) dt.items.add(f);
+      input.files = dt.files;
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+      return true;
+    } catch {
+      return false;
     }
   }
 
@@ -2265,6 +2693,7 @@
     $("#back-to-directions").addEventListener("click", () => {
       state.showDirections = true;
       syncView();
+      syncRouterUrl(false);
       window.scrollTo({ top: 0, behavior: "smooth" });
     });
     $("#back-to-canvas").addEventListener("click", () => {
@@ -2274,6 +2703,28 @@
         return;
       }
       syncView();
+      syncRouterUrl(false);
+    });
+    $("#toggle-remix-btn").addEventListener("click", () => {
+      const bar = $("#remix-bar");
+      const btn = $("#toggle-remix-btn");
+      const opening = bar.hidden;
+      bar.hidden = !opening;
+      btn.setAttribute("aria-expanded", String(opening));
+      if (opening && window.StudioLineage) {
+        window.StudioLineage.mountRemix(bar, { project: state.project, onSubmitRemix: submitDirectionRemix });
+      }
+    });
+    $("#compare-directions-btn").addEventListener("click", () => {
+      const built = (state.project && state.project.alternatives || [])
+        .filter((a) => Array.isArray(a.revisions) && a.revisions.length > 0);
+      if (built.length < 2) return;
+      const candId = built[0].revisions[0].id;
+      const baseId = built[1].revisions[0].id;
+      openRevision(candId, false).then(() => openCompareWith(baseId, "split"));
+    });
+    $("#open-lineage-map").addEventListener("click", () => {
+      if (state.lineageMap && state.project) state.lineageMap.open(state.project, state.activeRevisionId);
     });
     const detailsDialog = $("#details-dialog");
     const openDetails = () => {
@@ -2282,6 +2733,11 @@
     };
     $("#open-details").addEventListener("click", openDetails);
     $("#open-files").addEventListener("click", openDetails);
+    $("#reference-preview").addEventListener("click", openDetails);
+    for (const boxId of ["auto-repair", "review-enabled", "auto-improve", "auto-suggestions"]) {
+      const cb = $("#" + boxId);
+      if (cb) cb.addEventListener("change", syncMultiplierNotice);
+    }
     bindBackdropClose(detailsDialog);
     $("#study-edit-form").addEventListener("submit", async (event) => {
       event.preventDefault();
@@ -2302,6 +2758,8 @@
           body: JSON.stringify({ title, brief }),
         });
         state.project = updated;
+        updated.assets = Array.isArray(updated.assets) ? updated.assets : [];
+        cacheSet(state.projectCache, state.projectId, updated, 24);
         showProject();
         populateDetailsDialog();
         loadProjects().catch(() => {});
@@ -2329,7 +2787,10 @@
       state.deleteArmed = false;
       button.textContent = "Delete study";
       try {
-        await api("/api/projects/" + encodeURIComponent(state.projectId), { method: "DELETE" });
+        const deletedId = state.projectId;
+        await api("/api/projects/" + encodeURIComponent(deletedId), { method: "DELETE" });
+        state.projectCache.delete(deletedId);
+        if (state.router) state.router.broadcast("study-deleted", { projectId: deletedId });
         detailsDialog.close();
         showWelcome();
         showToast("Study deleted.");
@@ -2361,9 +2822,34 @@
       if (document.fullscreenElement) document.exitFullscreen();
       else if (shell.requestFullscreen) shell.requestFullscreen().catch((error) => showToast(error.message));
     });
+    document.addEventListener("fullscreenchange", () => {
+      const label = $("#fullscreen-button span");
+      if (label) label.textContent = document.fullscreenElement ? "Exit fullscreen" : "Fullscreen";
+    });
+    $("#rev-prev").addEventListener("click", () => stepRevision(-1));
+    $("#rev-next").addEventListener("click", () => stepRevision(1));
+    $("#toast").addEventListener("click", hideToast);
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) syncDocumentTitle();
+    });
     $("#preview-tab").addEventListener("click", () => switchView("preview"));
+    $("#compare-tab").addEventListener("click", () => openCompareWith(state.compareAgainst));
     $("#source-tab").addEventListener("click", () => switchView("source"));
     $("#board-tab").addEventListener("click", () => switchView("board"));
+    $("#export-snapshot-desktop").addEventListener("click", () => {
+      if (state.stage && state.revision) state.stage.exportDesktopPng(state.revision, currentStudySlug());
+    });
+    $("#export-showcase").addEventListener("click", () => {
+      if (!state.stage || !state.revision) return;
+      const alt = (state.project && state.project.alternatives || []).find((a) => a.id === state.activeAlternativeId);
+      state.stage.openShowcase({
+        project: state.project,
+        revision: state.revision,
+        alternative: alt || null,
+        review: state.review || null,
+        slug: currentStudySlug(),
+      });
+    });
     $("#source-copy").addEventListener("click", async () => {
       const html = (state.revision && state.revision.source_html) || $("#source-code").textContent || "";
       if (!html) return;
@@ -2388,8 +2874,12 @@
       el.title = opened ? "Click to collapse" : "Click to read the full brief";
     });
     $("#reference-image").addEventListener("change", () => {
-      const file = $("#reference-image").files[0];
-      $("#upload-name").textContent = file ? file.name : "＋ Reference image";
+      const file = $("#reference-image").files[0] || null;
+      updateReferencePreview(file);
+    });
+    $("#ref-preview-clear").addEventListener("click", () => {
+      $("#reference-image").value = "";
+      updateReferencePreview(null);
     });
     $("#initial-assets").addEventListener("change", () => {
       const files = Array.from($("#initial-assets").files || []);
@@ -2415,6 +2905,12 @@
       }
       if (data.type === "possibility-studio-focus-toggle" && document.body.dataset.view === "shape") {
         setFocus(!document.body.classList.contains("focus-mode"));
+      }
+      if (data.type === "possibility-studio-command" && state.openCommandPalette) {
+        state.openCommandPalette();
+      }
+      if (data.type === "possibility-studio-step-rev" && document.body.dataset.view === "shape") {
+        stepRevision(data.delta === 1 ? 1 : -1);
       }
       if (event.data && event.data.type === "possibility-studio-preview-error") {
         const message = typeof event.data.message === "string" ? event.data.message : "Runtime error";
@@ -2443,7 +2939,20 @@
         state.targets.splice(index, 1);
         renderTargets();
       });
-      chip.append(label, remove);
+      if (state.editor) {
+        const jumpCode = document.createElement("button");
+        jumpCode.type = "button";
+        jumpCode.textContent = "</>";
+        jumpCode.title = "Jump to this element in Live Code Studio";
+        jumpCode.addEventListener("click", () => {
+          switchView("source");
+          state.editor.setEditing(true);
+          requestAnimationFrame(() => state.editor.jumpToPick(target));
+        });
+        chip.append(label, jumpCode, remove);
+      } else {
+        chip.append(label, remove);
+      }
       return chip;
     }));
     list.hidden = state.targets.length === 0;
@@ -2515,6 +3024,7 @@
 
     const apply = () => {
       const mode = state.viewportMode;
+      const isMatrix = mode === "matrix";
       const preset = VIEWPORTS[mode];
       document.querySelectorAll("#viewport-controls [data-vp]").forEach((button) => {
         const active = button.dataset.vp === mode;
@@ -2523,6 +3033,28 @@
       });
       flipButton.disabled = !preset;
       flipButton.setAttribute("aria-pressed", String(Boolean(preset && state.viewportFlipped)));
+
+      if (isMatrix) {
+        scroller.hidden = true;
+        $("#zoom-controls").hidden = true;
+        $("#inspect-toggle").hidden = true;
+        if (state.setInspecting) state.setInspecting(false);
+        badge.textContent = "1280 · 768 · 390 live matrix";
+        badge.hidden = false;
+        if (state.stage && state.revision && state.canvasView === "preview") {
+          state.stage.activateMatrix(state.revision);
+        }
+        syncAllSliders();
+        syncRouterUrl(true);
+        return;
+      }
+
+      if (state.stage && state.stage.isMatrixActive()) state.stage.deactivateMatrix();
+      scroller.hidden = false;
+      if (state.canvasView === "preview") {
+        $("#zoom-controls").hidden = false;
+        $("#inspect-toggle").hidden = false;
+      }
 
       if (!preset) {
         scroller.classList.remove("is-device");
@@ -2564,6 +3096,8 @@
       $("#zoom-reset").textContent = Math.round(zoom * 100) + "%";
       $("#zoom-out").disabled = zoom <= ZOOM_STEPS[0] + 0.001;
       $("#zoom-in").disabled = zoom >= ZOOM_STEPS[ZOOM_STEPS.length - 1] - 0.001;
+      syncAllSliders();
+      syncRouterUrl(true);
     };
 
     const stepOut = () => {
@@ -2614,6 +3148,28 @@
     $("#zoom-out").addEventListener("click", stepOut);
     $("#zoom-in").addEventListener("click", stepIn);
     $("#zoom-reset").addEventListener("click", resetZoom);
+    let lastWheelZoom = 0;
+    scroller.addEventListener("wheel", (event) => {
+      if (!(event.ctrlKey || event.metaKey)) return;
+      event.preventDefault();
+      const now = performance.now();
+      if (now - lastWheelZoom < 90) return;
+      lastWheelZoom = now;
+      if (event.deltaY < 0) stepIn();
+      else if (event.deltaY > 0) stepOut();
+    }, { passive: false });
+    state.zoom = { stepIn, stepOut, resetZoom, setViewport(nextMode) {
+      state.viewportMode = nextMode;
+      state.viewportFlipped = false;
+      autoFit = nextMode !== "fill";
+      if (nextMode === "fill") zoom = 1;
+      apply();
+    }, flip() {
+      if (!VIEWPORTS[state.viewportMode]) return;
+      state.viewportFlipped = !state.viewportFlipped;
+      autoFit = true;
+      apply();
+    } };
     document.addEventListener("keydown", (event) => {
       if (!(event.metaKey || event.ctrlKey) || event.altKey) return;
       if (document.body.dataset.view !== "shape" || panel.hidden || document.querySelector("dialog[open]")) return;
@@ -2664,6 +3220,14 @@ const VERDICTS = { ship: "Ready to ship", improve: "Worth improving", broken: "B
     drawReviewChip(review);
     if (review && ["pending", "running"].includes(review.status)) {
       state.reviewTimer = setTimeout(() => loadReview(revisionId), 3000);
+    } else if (review && review.status === "failed" && review.error_code && review.id && !state.notifiedFailedReviews.has(review.id)) {
+      state.notifiedFailedReviews.add(review.id);
+      if (state.telemetry) {
+        state.telemetry.handleBudgetError({
+          code: review.error_code,
+          detail: review.error || "",
+        });
+      }
     } else if (review && review.status === "ready") {
       if ($("#review-dialog").open) drawReview(review);
       if (review.auto_improve_operation_id && !state.autoImproveWatched.has(review.auto_improve_operation_id)) {
@@ -2694,7 +3258,7 @@ const VERDICTS = { ship: "Ready to ship", improve: "Worth improving", broken: "B
       chip.textContent = "Reviewing…";
     } else if (review.status === "failed") {
       chip.classList.add("is-failed");
-      chip.textContent = "Review failed · retry";
+      chip.textContent = review.error_code ? "Review blocked by budget · retry" : "Review failed · retry";
       chip.title = review.error || "";
     } else {
       chip.classList.add("is-" + review.verdict);
@@ -2939,8 +3503,13 @@ const VERDICTS = { ship: "Ready to ship", improve: "Worth improving", broken: "B
     let controller = null;
     let result = "";
 
+    const levelSwitch = dialog.querySelector(".level-switch");
     const levelButtons = [...dialog.querySelectorAll("[data-level]")];
-    const markLevel = () => levelButtons.forEach((button) => button.setAttribute("aria-checked", String(button.dataset.level === level)));
+    const markLevel = () => {
+      levelButtons.forEach((button) => button.setAttribute("aria-checked", String(button.dataset.level === level)));
+      if (levelSwitch) levelSwitch.dataset.activeLevel = level;
+      syncAllSliders();
+    };
     markLevel();
     levelButtons.forEach((button) => button.addEventListener("click", () => {
       level = button.dataset.level;
@@ -2971,6 +3540,15 @@ const VERDICTS = { ship: "Ready to ship", improve: "Worth improving", broken: "B
         status.textContent = "Ready. Edit it here or use it as is.";
         $("#enhance-use").disabled = false;
       } else if (event.type === "error") {
+        if (event.code && state.telemetry) {
+          state.telemetry.handleBudgetError({
+            code: event.code,
+            scope: event.scope || null,
+            limit_usd_micros: event.limit_usd_micros,
+            available_usd_micros: event.available_usd_micros,
+            detail: event.message || "",
+          });
+        }
         fail(event.message);
       }
     };
@@ -2985,17 +3563,35 @@ const VERDICTS = { ship: "Ready to ship", improve: "Worth improving", broken: "B
       $("#enhance-use").disabled = true;
       $("#enhance-error").hidden = true;
       status.textContent = "Starting";
+      const studyBriefProjectId = mode === "brief" && target === $("#details-project-brief") && state.projectId
+        ? state.projectId
+        : undefined;
       try {
         const response = await fetch("/api/enhance", {
           method: "POST",
           credentials: "same-origin",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ text, mode, level, revision_id: mode === "edit" ? state.activeRevisionId : undefined }),
+          body: JSON.stringify({
+            text,
+            mode,
+            level,
+            revision_id: mode === "edit" ? state.activeRevisionId : undefined,
+            project_id: studyBriefProjectId,
+          }),
           signal: controller.signal,
         });
         if (!response.ok) {
           const payload = await response.json().catch(() => ({}));
-          throw new Error(typeof payload.detail === "string" ? payload.detail : "The enhancer request failed (" + response.status + ").");
+          const err = new Error(typeof payload.detail === "string" ? payload.detail : "The enhancer request failed (" + response.status + ").");
+          if (payload && typeof payload === "object") {
+            err.code = payload.code || null;
+            err.scope = payload.scope || null;
+            err.limit_usd_micros = payload.limit_usd_micros;
+            err.available_usd_micros = payload.available_usd_micros;
+            err.detail = payload.detail || "";
+          }
+          if (state.telemetry) state.telemetry.handleBudgetError(err);
+          throw err;
         }
         const reader = response.body.getReader();
         const decoder = new TextDecoder();
@@ -3035,6 +3631,7 @@ const VERDICTS = { ship: "Ready to ship", improve: "Worth improving", broken: "B
     };
 
     $("#enhance-brief").addEventListener("click", () => open($("#project-brief"), "brief"));
+    $("#enhance-study-brief").addEventListener("click", () => open($("#details-project-brief"), "brief"));
     $("#enhance-edit").addEventListener("click", () => open($("#refine-instruction"), "edit"));
     $("#enhance-again").addEventListener("click", run);
     $("#enhance-use").addEventListener("click", () => {
@@ -3185,6 +3782,7 @@ const VERDICTS = { ship: "Ready to ship", improve: "Worth improving", broken: "B
 
   function setupInspector() {
     const toggle = $("#inspect-toggle");
+    const hud = $("#inspect-hud");
     let inspecting = false;
 
     function tellFrame() {
@@ -3192,16 +3790,22 @@ const VERDICTS = { ship: "Ready to ship", improve: "Worth improving", broken: "B
       if (frame.contentWindow) frame.contentWindow.postMessage({ type: "possibility-studio-inspect", on: inspecting }, "*");
     }
 
-    $("#prototype-frame").addEventListener("load", tellFrame);
+    $("#prototype-frame").addEventListener("load", () => {
+      clearTimeout(frameLoadFallback);
+      $("#preview-frame-wrap").classList.remove("is-loading");
+      tellFrame();
+    });
 
     function setInspecting(on) {
       inspecting = on;
       tellFrame();
       toggle.setAttribute("aria-pressed", String(on));
+      if (hud) hud.hidden = !on;
     }
     state.setInspecting = setInspecting;
 
     toggle.addEventListener("click", () => setInspecting(!inspecting));
+    $("#inspect-hud-exit").addEventListener("click", () => setInspecting(false));
     document.addEventListener("keydown", (event) => {
       if (document.querySelector("dialog[open]")) return;
       if (event.altKey && event.code === "KeyI") setInspecting(!inspecting);
@@ -3223,6 +3827,7 @@ const VERDICTS = { ship: "Ready to ship", improve: "Worth improving", broken: "B
       const next = current() === "dark" ? "light" : "dark";
       document.documentElement.dataset.theme = next;
       try { localStorage.setItem("studio-theme", next); } catch { /* the choice lasts for this visit */ }
+      if (state.router) state.router.broadcast("theme-changed", { theme: next });
       paint();
     });
     query.addEventListener("change", paint);
@@ -3284,7 +3889,8 @@ const VERDICTS = { ship: "Ready to ship", improve: "Worth improving", broken: "B
     body.classList.toggle("focus-mode", on);
     $("#focus-bar").hidden = !on;
     $("#focus-button").setAttribute("aria-pressed", String(on));
-    $("#focus-button").textContent = on ? "Exit focus" : "Focus";
+    const focusLabel = $("#focus-button span");
+    if (focusLabel) focusLabel.textContent = on ? "Exit focus" : "Focus";
     if (on && !narrowQuery.matches) $("#focus-instruction").focus();
     if (state.refitPreview) requestAnimationFrame(() => state.refitPreview());
   }
@@ -3301,8 +3907,14 @@ const VERDICTS = { ship: "Ready to ship", improve: "Worth improving", broken: "B
       page.replaceChildren(note);
     };
     const preview = (data) => {
+      const payload = Object.assign({ type: "possibility-studio-theme" }, data);
+      const wins = new Set();
       const frame = $("#prototype-frame");
-      if (frame && frame.contentWindow) frame.contentWindow.postMessage(Object.assign({ type: "possibility-studio-theme" }, data), "*");
+      if (frame && frame.contentWindow) wins.add(frame.contentWindow);
+      if (state.stage) state.stage.getMatrixWindows().forEach((w) => wins.add(w));
+      if (state.compare) state.compare.getPreviewWindows().forEach((w) => wins.add(w));
+      if (state.editor) state.editor.getPreviewWindows().forEach((w) => wins.add(w));
+      wins.forEach((win) => { try { win.postMessage(payload, "*"); } catch { /* ignore */ } });
     };
     async function load(force) {
       const revisionId = state.activeRevisionId;
@@ -3359,9 +3971,11 @@ const VERDICTS = { ship: "Ready to ship", improve: "Worth improving", broken: "B
     const fold = $("#panel-fold");
     const focusInput = $("#focus-instruction");
 
+    const widthTip = $("#panel-width-tip");
     const setWidth = (px, save) => {
       const width = Math.max(PANEL_MIN, Math.min(Math.floor(innerWidth / 2), Math.round(px)));
       body.style.setProperty("--panel-w", width + "px");
+      if (widthTip) widthTip.textContent = width + "px";
       if (save) savePref("studio-panel-w", String(width));
     };
     const setFolded = (on) => {
@@ -3369,8 +3983,9 @@ const VERDICTS = { ship: "Ready to ship", improve: "Worth improving", broken: "B
       fold.setAttribute("aria-expanded", String(!on));
       const label = on ? "Unfold the tool panel" : "Fold the tool panel";
       fold.setAttribute("aria-label", label);
-      fold.title = label;
+      fold.title = label + " (" + MOD_GLYPH + "\\)";
       savePref("studio-panel-folded", on ? "1" : "0");
+      syncAllSliders();
     };
     const setSnap = (snap) => {
       body.dataset.snap = snap;
@@ -3380,9 +3995,11 @@ const VERDICTS = { ship: "Ready to ship", improve: "Worth improving", broken: "B
     const setTab = (name) => {
       for (const tab of document.querySelectorAll(".panel-tab")) {
         const on = tab.dataset.tab === name;
+        tab.classList.toggle("active", on);
         tab.setAttribute("aria-selected", String(on));
         $("#panel-" + tab.dataset.tab).hidden = !on;
       }
+      syncAllSliders();
     };
     const snapHeights = () => [122, innerHeight * 0.5, innerHeight * 0.88];
     const measureDock = () => {
@@ -3402,6 +4019,7 @@ const VERDICTS = { ship: "Ready to ship", improve: "Worth improving", broken: "B
         setTab(name);
         if (narrowQuery.matches && body.dataset.snap === "peek") setSnap("half");
       },
+      toggleFold() { setFolded(!body.classList.contains("panel-folded")); },
     };
 
     for (const tab of document.querySelectorAll(".panel-tab")) {
@@ -3438,6 +4056,8 @@ const VERDICTS = { ship: "Ready to ship", improve: "Worth improving", broken: "B
       event.preventDefault();
       handle.setPointerCapture(event.pointerId);
       panel.classList.add("is-dragging");
+      if (!narrowQuery.matches) body.classList.add("is-resizing-panel");
+      if (widthTip) widthTip.textContent = panel.offsetWidth + "px";
       drag = { x: event.clientX, y: event.clientY, width: panel.offsetWidth, height: panel.offsetHeight, moved: false };
     });
     handle.addEventListener("pointermove", (event) => {
@@ -3456,6 +4076,7 @@ const VERDICTS = { ship: "Ready to ship", improve: "Worth improving", broken: "B
       const state = drag;
       drag = null;
       panel.classList.remove("is-dragging");
+      body.classList.remove("is-resizing-panel");
       if (!narrowQuery.matches) {
         savePref("studio-panel-w", String(panel.offsetWidth));
         return;
@@ -3581,6 +4202,770 @@ const VERDICTS = { ship: "Ready to ship", improve: "Worth improving", broken: "B
     window.addEventListener("resize", () => document.querySelectorAll("textarea.grow").forEach(fitField));
   }
 
+  function setupSliders() {
+    document.querySelectorAll(".seg-group").forEach((group) => {
+      const slider = document.createElement("span");
+      slider.className = "seg-slider";
+      slider.setAttribute("aria-hidden", "true");
+      group.prepend(slider);
+      const update = () => {
+        const active = group.querySelector("[aria-selected='true'], [aria-checked='true']") || group.querySelector(".active");
+        if (!active || active.offsetWidth === 0 || group.offsetParent === null) {
+          group.classList.remove("has-slider");
+          slider.style.setProperty("--seg-o", "0");
+          return;
+        }
+        group.classList.add("has-slider");
+        slider.style.setProperty("--seg-x", active.offsetLeft + "px");
+        slider.style.setProperty("--seg-w", active.offsetWidth + "px");
+        slider.style.setProperty("--seg-o", "1");
+      };
+      state.sliderUpdaters.push(update);
+      if (window.ResizeObserver) new ResizeObserver(update).observe(group);
+      requestAnimationFrame(update);
+    });
+  }
+
+  function setupBriefDropAndPaste() {
+    const form = $("#create-project-form");
+    const refInput = $("#reference-image");
+    const assetsInput = $("#initial-assets");
+    const REF_TYPES = new Set(["image/png", "image/jpeg", "image/webp"]);
+    let dragDepth = 0;
+
+    const attachDropped = (fileList) => {
+      const files = Array.from(fileList || []);
+      if (!files.length) return;
+      const images = files.filter((f) => REF_TYPES.has(f.type));
+      const others = files.filter((f) => !REF_TYPES.has(f.type));
+      if (images.length === 1 && !others.length && !refInput.files.length) {
+        if (assignFileToInput(refInput, [images[0]])) {
+          showToast("Attached " + images[0].name + " as visual reference.");
+        }
+        return;
+      }
+      const existing = Array.from(assetsInput.files || []);
+      if (assignFileToInput(assetsInput, [...existing, ...files])) {
+        showToast("Attached " + files.length + (files.length === 1 ? " file" : " files") + " to this study.");
+      }
+    };
+
+    form.addEventListener("dragenter", (event) => {
+      if (!event.dataTransfer || !Array.from(event.dataTransfer.types || []).includes("Files")) return;
+      event.preventDefault();
+      dragDepth += 1;
+      form.classList.add("is-dragover");
+    });
+    form.addEventListener("dragover", (event) => {
+      if (!event.dataTransfer || !Array.from(event.dataTransfer.types || []).includes("Files")) return;
+      event.preventDefault();
+      event.dataTransfer.dropEffect = "copy";
+    });
+    form.addEventListener("dragleave", () => {
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (dragDepth === 0) form.classList.remove("is-dragover");
+    });
+    form.addEventListener("drop", (event) => {
+      dragDepth = 0;
+      form.classList.remove("is-dragover");
+      if (!event.dataTransfer || !event.dataTransfer.files || !event.dataTransfer.files.length) return;
+      event.preventDefault();
+      attachDropped(event.dataTransfer.files);
+    });
+
+    $("#project-brief").addEventListener("paste", (event) => {
+      const items = Array.from((event.clipboardData && event.clipboardData.items) || []);
+      const imgItem = items.find((item) => item.kind === "file" && REF_TYPES.has(item.type));
+      if (!imgItem) return;
+      const blob = imgItem.getAsFile();
+      if (!blob) return;
+      event.preventDefault();
+      const ext = blob.type.split("/")[1] || "png";
+      const named = new File([blob], "pasted-reference." + ext, { type: blob.type });
+      if (assignFileToInput(refInput, [named])) {
+        showToast("Attached pasted image as visual reference.");
+      }
+    });
+  }
+
+  function setupSourceSearch() {
+    const input = $("#source-search");
+    const countEl = $("#source-match-count");
+    const prevBtn = $("#source-find-prev");
+    const nextBtn = $("#source-find-next");
+    const code = $("#source-code");
+    let hits = [];
+    let activeIdx = -1;
+
+    const focusHit = (index) => {
+      if (!hits.length) return;
+      activeIdx = (index + hits.length) % hits.length;
+      hits.forEach((mark, i) => mark.classList.toggle("is-active", i === activeIdx));
+      hits[activeIdx].scrollIntoView({ block: "center", behavior: "smooth" });
+      countEl.textContent = (activeIdx + 1) + " / " + hits.length;
+    };
+
+    const runSearch = () => {
+      const raw = (state.revision && state.revision.source_html) || "";
+      const query = input.value;
+      hits = [];
+      activeIdx = -1;
+      if (!query) {
+        countEl.hidden = true;
+        prevBtn.hidden = true;
+        nextBtn.hidden = true;
+        code.textContent = raw;
+        code.dataset.lit = "";
+        if (!$("#source-panel").hidden) highlightSource();
+        return;
+      }
+      const lowerRaw = raw.toLowerCase();
+      const lowerQ = query.toLowerCase();
+      const frag = document.createDocumentFragment();
+      let pos = 0;
+      let found = 0;
+      const MAX_HITS = 400;
+      while (found < MAX_HITS) {
+        const at = lowerRaw.indexOf(lowerQ, pos);
+        if (at < 0) break;
+        if (at > pos) frag.append(document.createTextNode(raw.slice(pos, at)));
+        const mark = document.createElement("mark");
+        mark.className = "source-hit";
+        mark.textContent = raw.slice(at, at + query.length);
+        frag.append(mark);
+        hits.push(mark);
+        pos = at + query.length;
+        found += 1;
+      }
+      if (pos < raw.length) frag.append(document.createTextNode(raw.slice(pos)));
+      code.replaceChildren(frag);
+      code.dataset.lit = "search";
+      countEl.hidden = false;
+      prevBtn.hidden = hits.length < 2;
+      nextBtn.hidden = hits.length < 2;
+      if (!hits.length) {
+        countEl.textContent = "0 matches";
+      } else {
+        focusHit(0);
+      }
+    };
+
+    let timer = null;
+    input.addEventListener("input", () => {
+      clearTimeout(timer);
+      timer = setTimeout(runSearch, 90);
+    });
+    input.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && hits.length) {
+        event.preventDefault();
+        focusHit(activeIdx + (event.shiftKey ? -1 : 1));
+      } else if (event.key === "Escape") {
+        input.value = "";
+        runSearch();
+        input.blur();
+      }
+    });
+    prevBtn.addEventListener("click", () => focusHit(activeIdx - 1));
+    nextBtn.addEventListener("click", () => focusHit(activeIdx + 1));
+    state.clearSourceSearch = () => {
+      input.value = "";
+      hits = [];
+      activeIdx = -1;
+      countEl.hidden = true;
+      prevBtn.hidden = true;
+      nextBtn.hidden = true;
+    };
+  }
+
+  function setupCommandPalette() {
+    const dialog = $("#command-dialog");
+    const input = $("#command-input");
+    const list = $("#command-list");
+    let items = [];
+    let active = 0;
+
+    const buildCommands = () => {
+      const cmds = [];
+      const inShape = document.body.dataset.view === "shape";
+      const hasProject = Boolean(state.project);
+
+      if (inShape) {
+        cmds.push(
+          { group: "Canvas", label: "Preview view", hint: "Show runnable prototype", run: () => switchView("preview") },
+          { group: "Canvas", label: "Compare studio (Curtain / Split / Diff)", hint: "Side-by-side live wipe & semantic diff", kbd: "C", run: () => openCompareWith(state.compareAgainst) },
+          { group: "Canvas", label: "Live Code studio", hint: "Edit HTML/CSS/JS live & save as child version", kbd: MOD_GLYPH + "E", run: () => { switchView("source"); if (state.editor) state.editor.setEditing(true); } },
+          { group: "Canvas", label: "Build board", hint: "Tokens, palette, and components", run: () => switchView("board") },
+          { group: "Canvas", label: "Point at a part", hint: "Target an element for edits", kbd: "Alt+I", run: () => $("#inspect-toggle").click() },
+          { group: "Canvas", label: document.body.classList.contains("focus-mode") ? "Exit focus mode" : "Enter focus mode", hint: "Distraction-free canvas", kbd: "F", run: () => setFocus(!document.body.classList.contains("focus-mode")) },
+          { group: "Canvas", label: "Viewport: Responsive Matrix (1280 + 768 + 390)", hint: "Simultaneous 3-device live stage wall", kbd: "M", run: () => { switchView("preview"); state.zoom && state.zoom.setViewport("matrix"); } },
+          { group: "Canvas", label: "Viewport: Fill stage", hint: "Responsive full width", run: () => { switchView("preview"); state.zoom && state.zoom.setViewport("fill"); } },
+          { group: "Canvas", label: "Viewport: Desktop 1280×800", hint: "Standard desktop frame", run: () => { switchView("preview"); state.zoom && state.zoom.setViewport("desktop"); } },
+          { group: "Canvas", label: "Viewport: Tablet 768×1024", hint: "Tablet frame", run: () => { switchView("preview"); state.zoom && state.zoom.setViewport("tablet"); } },
+          { group: "Canvas", label: "Viewport: Phone 390×844", hint: "Mobile frame", run: () => { switchView("preview"); state.zoom && state.zoom.setViewport("phone"); } },
+          { group: "Canvas", label: "Flip portrait / landscape", hint: "Rotate device viewport", run: () => { switchView("preview"); state.zoom && state.zoom.flip(); } },
+          { group: "Canvas", label: "Toggle fullscreen", hint: "Expand stage to full screen", run: () => $("#fullscreen-button").click() },
+        );
+        cmds.push(
+          { group: "Tools", label: "Edit panel", hint: "Refine instructions & suggestions", run: () => state.panel && state.panel.show("edit") },
+          { group: "Tools", label: "Colors panel", hint: "Live palette & OKLCH color editor", run: () => { state.panel && state.panel.show("colors"); $("#panel-tab-colors").click(); } },
+          { group: "Tools", label: "Report panel", hint: "Implementation claims & browser checks", run: () => state.panel && state.panel.show("report") },
+          { group: "Tools", label: document.body.classList.contains("panel-folded") ? "Unfold tool panel" : "Fold tool panel", hint: "Expand canvas space", kbd: MOD_GLYPH + "\\", run: () => state.panel && state.panel.toggleFold() },
+          { group: "Tools", label: "Independent visual review", hint: "Grade screenshots against criteria", run: () => openReview() },
+          { group: "Tools", label: "Back to directions", hint: "View, synthesize, or generate directions", run: () => $("#back-to-directions").click() },
+          { group: "Tools", label: "Showcase presentation card", hint: "2× Retina board with palette, desktop & mobile", run: () => $("#export-showcase").click() },
+          { group: "Tools", label: "Export 2× PNG snapshot", hint: "Crisp 2560 × 1600 capture", run: () => $("#export-snapshot-desktop").click() },
+          { group: "Tools", label: "Export HTML file", hint: "Standalone runnable page", run: () => $("#export-link").click() },
+          { group: "Tools", label: "Export skill bundle", hint: "Reusable style & build skill", run: () => openSkillExport() },
+          { group: "Tools", label: "Export project handoff", hint: "Zip for developers & coding agents", run: () => openProjectExport() },
+        );
+      }
+
+      if (hasProject) {
+        cmds.push(
+          { group: "Tools", label: "Spatial lineage map & branches", hint: "Visual DAG, forks & direction synthesis", kbd: "G", run: () => state.lineageMap && state.lineageMap.open(state.project, state.activeRevisionId) },
+          { group: "Tools", label: "Study details, reference & files", hint: "Edit title, reference image, quota & assets", run: () => $("#open-details").click() },
+          { group: "Tools", label: "Token & spend usage ledger", hint: "Metered token counts & cost breakdown", run: () => state.telemetry && state.telemetry.openUsageLedger(state.projectId) },
+          { group: "Tools", label: "Export portable study archive (.zip)", hint: "Backup all versions, branches & media", run: () => state.router && state.router.exportStudyArchive(state.projectId, currentStudySlug()) },
+        );
+        const revList = activeRevisionList();
+        revList.forEach((rev, index) => {
+          const vNum = revList.length - index;
+          cmds.push({
+            group: "Versions in this direction",
+            label: "v" + vNum + " · " + shortText(rev.instruction || "Starting prototype", 56),
+            hint: [rev.id === state.activeRevisionId ? "Current" : "", relativeTime(rev.created_at)].filter(Boolean).join(" · "),
+            run: () => openRevision(rev.id, false),
+          });
+        });
+      }
+
+      if (state.telemetry) {
+        const roles = state.telemetry.getRoles();
+        for (const prof of state.telemetry.getProfiles()) {
+          cmds.push({
+            group: "Provider profiles",
+            label: "Use Main profile: " + prof.name,
+            hint: (roles.main === prof.id ? "Active Main · " : "") + prof.model,
+            run: () => state.telemetry.assignMainProfile(prof.id).then(() => showToast(`Switched Main role to ${prof.name}.`)),
+          });
+        }
+      }
+
+      cmds.push(
+        { group: "Studio", label: "New exploration", hint: "Start a fresh brief", run: () => showWelcome() },
+        { group: "Studio", label: "Import study archive (.zip)", hint: "Restore a portable study backup", run: () => state.router && state.router.triggerImport() },
+        { group: "Studio", label: "Toggle Light / Dark theme", hint: "Switch archival paper or dark slate", run: () => $("#theme-toggle").click() },
+        { group: "Studio", label: "Provider settings & profiles", hint: "Models, roles, pricing & spend caps", run: () => openSettings() },
+        { group: "Studio", label: "Keyboard shortcuts", hint: "View all quick keys", kbd: "?", run: () => $("#shortcuts-dialog").showModal() },
+      );
+
+      for (const project of state.projects || []) {
+        const revs = Number(project.revision_count ?? 0);
+        cmds.push({
+          group: "Studies",
+          label: project.title,
+          hint: [project.id === state.projectId ? "Open now" : "", revs ? revs + (revs === 1 ? " version" : " versions") : "Directions only", relativeTime(project.updated_at)].filter(Boolean).join(" · "),
+          run: () => openProject(project.id),
+        });
+      }
+      return cmds;
+    };
+
+    const scoreMatch = (query, item) => {
+      if (!query) return 1;
+      const hay = (item.label + " " + (item.hint || "") + " " + item.group).toLowerCase();
+      const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
+      let score = 0;
+      for (const term of terms) {
+        const idx = hay.indexOf(term);
+        if (idx < 0) return 0;
+        score += idx === 0 ? 4 : hay[idx - 1] === " " ? 3 : 1;
+      }
+      if (item.label.toLowerCase().startsWith(query.toLowerCase())) score += 5;
+      return score;
+    };
+
+    const setSelected = (index) => {
+      active = index;
+      const nodes = list.querySelectorAll(".command-item");
+      nodes.forEach((node) => {
+        const on = Number(node.dataset.index) === active;
+        node.setAttribute("aria-selected", String(on));
+        if (on) node.scrollIntoView({ block: "nearest" });
+      });
+    };
+
+    const render = () => {
+      const q = input.value.trim();
+      const all = buildCommands();
+      items = q
+        ? all.map((c) => ({ c, s: scoreMatch(q, c) })).filter((x) => x.s > 0).sort((a, b) => b.s - a.s).map((x) => x.c).slice(0, 40)
+        : all.slice(0, 40);
+      active = 0;
+      if (!items.length) {
+        const empty = document.createElement("li");
+        empty.className = "command-empty";
+        empty.textContent = "No matching study or action.";
+        list.replaceChildren(empty);
+        return;
+      }
+      const rows = [];
+      let lastGroup = null;
+      items.forEach((item, index) => {
+        if (item.group !== lastGroup) {
+          lastGroup = item.group;
+          const head = document.createElement("li");
+          head.className = "command-group";
+          head.setAttribute("role", "presentation");
+          head.textContent = item.group;
+          rows.push(head);
+        }
+        const row = document.createElement("li");
+        row.className = "command-item";
+        row.setAttribute("role", "option");
+        row.setAttribute("aria-selected", String(index === 0));
+        row.dataset.index = String(index);
+        const copy = document.createElement("div");
+        copy.className = "command-item-copy";
+        const b = document.createElement("b");
+        b.textContent = item.label;
+        copy.append(b);
+        if (item.hint) {
+          const small = document.createElement("small");
+          small.textContent = item.hint;
+          copy.append(small);
+        }
+        row.append(copy);
+        if (item.kbd) {
+          const k = document.createElement("kbd");
+          k.textContent = item.kbd;
+          row.append(k);
+        }
+        row.addEventListener("pointerenter", () => setSelected(index));
+        row.addEventListener("click", () => execute(index));
+        rows.push(row);
+      });
+      list.replaceChildren(...rows);
+    };
+
+    const execute = (index) => {
+      const item = items[index];
+      if (!item) return;
+      dialog.close();
+      item.run();
+    };
+
+    const open = () => {
+      if (dialog.open) return;
+      input.value = "";
+      render();
+      dialog.showModal();
+      input.focus();
+    };
+    state.openCommandPalette = open;
+
+    $("#open-command").addEventListener("click", open);
+    input.addEventListener("input", render);
+    input.addEventListener("keydown", (event) => {
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault();
+        if (!items.length) return;
+        const step = event.key === "ArrowDown" ? 1 : -1;
+        setSelected((active + step + items.length) % items.length);
+      } else if (event.key === "Enter") {
+        event.preventDefault();
+        execute(active);
+      }
+    });
+    bindBackdropClose(dialog);
+  }
+
+  function setupShortcuts() {
+    const shortcutsDialog = $("#shortcuts-dialog");
+    bindBackdropClose(shortcutsDialog);
+    $("#open-shortcuts").addEventListener("click", () => shortcutsDialog.showModal());
+    if (!IS_MAC) {
+      $("#command-kbd").textContent = "Ctrl+K";
+      document.querySelectorAll(".kbd-inline").forEach((el) => { el.textContent = "Ctrl↵"; });
+    }
+    document.addEventListener("keydown", (event) => {
+      const key = event.key.toLowerCase();
+      const inField = Boolean(event.target && event.target.closest && event.target.closest("input, textarea, select, [contenteditable]"));
+      if ((event.metaKey || event.ctrlKey) && !event.altKey && key === "k") {
+        event.preventDefault();
+        const openDialog = document.querySelector("dialog[open]");
+        if (openDialog && openDialog.id === "command-dialog") { openDialog.close(); return; }
+        if (openDialog) return;
+        if (state.openCommandPalette) state.openCommandPalette();
+        return;
+      }
+      if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key === "\\" && document.body.dataset.view === "shape") {
+        if (document.querySelector("dialog[open]")) return;
+        event.preventDefault();
+        if (state.panel) state.panel.toggleFold();
+        return;
+      }
+      if ((event.metaKey || event.ctrlKey) && !event.altKey && key === "e" && document.body.dataset.view === "shape") {
+        if (document.querySelector("dialog[open]")) return;
+        event.preventDefault();
+        if (state.canvasView !== "source") {
+          switchView("source");
+          if (state.editor) state.editor.setEditing(true);
+        } else if (state.editor) {
+          state.editor.setEditing(!state.editor.isEditing());
+        }
+        return;
+      }
+      if (document.querySelector("dialog[open]") || inField) return;
+      if (event.key === "?" && !event.metaKey && !event.ctrlKey && !event.altKey) {
+        event.preventDefault();
+        shortcutsDialog.showModal();
+        return;
+      }
+      if (key === "g" && !event.metaKey && !event.ctrlKey && !event.altKey && state.project && state.lineageMap) {
+        event.preventDefault();
+        state.lineageMap.open(state.project, state.activeRevisionId);
+        return;
+      }
+      if (document.body.dataset.view === "shape" && !event.metaKey && !event.ctrlKey && !event.altKey) {
+        if (key === "c") {
+          event.preventDefault();
+          if (state.canvasView === "compare") switchView("preview");
+          else openCompareWith(state.compareAgainst);
+          return;
+        }
+        if (key === "m" && state.zoom) {
+          event.preventDefault();
+          switchView("preview");
+          state.zoom.setViewport(state.viewportMode === "matrix" ? "fill" : "matrix");
+          return;
+        }
+      }
+      if (document.body.dataset.view === "shape" && !event.metaKey && !event.ctrlKey) {
+        if ((event.key === "[" && !event.altKey) || (event.altKey && event.key === "ArrowLeft")) {
+          event.preventDefault();
+          stepRevision(-1);
+          return;
+        }
+        if ((event.key === "]" && !event.altKey) || (event.altKey && event.key === "ArrowRight")) {
+          event.preventDefault();
+          stepRevision(1);
+          return;
+        }
+      }
+      if (document.body.dataset.view === "pick" && !event.metaKey && !event.ctrlKey && !event.altKey && ["1", "2", "3"].includes(event.key)) {
+        const cards = document.querySelectorAll("#directions-grid .direction-card .card-choose");
+        const target = cards[Number(event.key) - 1];
+        if (target) {
+          event.preventDefault();
+          target.focus();
+          target.scrollIntoView({ block: "nearest", behavior: "smooth" });
+        }
+      }
+    });
+  }
+
+  function projectHasRevision(project, revisionId) {
+    if (!project || !revisionId || !Array.isArray(project.alternatives)) return false;
+    return project.alternatives.some(
+      (alt) => Array.isArray(alt.revisions) && alt.revisions.some((rev) => rev.id === revisionId)
+    );
+  }
+
+  function currentStudySlug() {
+    const raw = (state.project && state.project.title) || "possibility";
+    return String(raw).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 48) || "possibility";
+  }
+
+  async function submitDirectionRemix(payload, validationError) {
+    if (validationError) {
+      showToast(validationError);
+      return;
+    }
+    if (!payload || !state.projectId) return;
+    const slot = state.projectId + ":remix:" + hashText(JSON.stringify(payload));
+    $("#remix-bar").hidden = true;
+    $("#toggle-remix-btn").setAttribute("aria-expanded", "false");
+    await startRequest({
+      path: "/api/projects/" + encodeURIComponent(state.projectId) + "/directions/remix",
+      body: payload,
+      slot,
+      kind: "remix",
+    });
+  }
+
+  async function submitForkRevision(revisionId, { title = "", steer = "" }) {
+    if (!revisionId || !state.projectId) return;
+    const slot = state.projectId + ":fork:" + revisionId + ":" + hashText(title + "|" + steer);
+    await startRequest({
+      path: "/api/revisions/" + encodeURIComponent(revisionId) + "/fork",
+      body: {
+        title,
+        steer,
+        browser_check: false,
+        screenshot: Boolean(steer && state.settings.vision_supported),
+      },
+      slot,
+      kind: "fork",
+    });
+  }
+
+  async function submitDirectCodeEdit({ revisionId, sourceHtml, instruction, browserCheck }) {
+    if (!revisionId || !state.projectId) return;
+    const slot = state.projectId + ":source_edit:" + revisionId + ":" + hashText(sourceHtml + "|" + instruction);
+    await startRequest({
+      path: "/api/revisions/" + encodeURIComponent(revisionId) + "/edit",
+      body: {
+        source_html: sourceHtml,
+        instruction,
+        browser_check: browserCheck,
+      },
+      slot,
+      kind: "source_edit",
+    });
+  }
+
+  function setupWorkbenchModules() {
+    const lineageDialog = $("#lineage-dialog");
+    const showcaseDialog = $("#showcase-dialog");
+    const usageDialog = $("#usage-dialog");
+    bindBackdropClose(lineageDialog);
+    bindBackdropClose(showcaseDialog);
+    bindBackdropClose(usageDialog);
+
+    if (window.StudioCompare) {
+      state.compare = window.StudioCompare.create($("#compare-panel"), {
+        api,
+        onOpenRevision: (revId) => {
+          state.canvasView = "preview";
+          openRevision(revId, false);
+        },
+        onStateChange: ({ baseId }) => {
+          state.compareAgainst = baseId || null;
+          syncRouterUrl(true);
+        },
+      });
+    }
+
+    if (window.StudioLineage) {
+      state.lineageMap = window.StudioLineage.setupMapDialog({
+        dialog: lineageDialog,
+        controlsEl: $("#lineage-map-controls"),
+        viewportEl: $("#lineage-map-viewport"),
+        canvasEl: $("#lineage-map-canvas"),
+        hooks: {
+          api,
+          getProject: () => state.project,
+          getActiveRevisionId: () => state.activeRevisionId,
+          onRefreshProject: () => reloadProjectAfterOperation(state.projectId, state.viewEpoch),
+          onOpenRevision: (revId) => openRevision(revId, false),
+          onCompareWith: (revId) => openCompareWith(revId),
+          onBuildAlternative: retryAlternative,
+          onForkRevision: submitForkRevision,
+        },
+      });
+    }
+
+    if (window.StudioEditor) {
+      state.editor = window.StudioEditor.create({
+        panelEl: $("#source-panel"),
+        toggleBtn: $("#source-edit-toggle"),
+        mountEl: $("#live-editor-mount"),
+        sizeEl: $("#source-size"),
+        hooks: {
+          api,
+          showToast,
+          onSaveSourceEdit: submitDirectCodeEdit,
+        },
+      });
+    }
+
+    if (window.StudioStage) {
+      state.stage = window.StudioStage.create({
+        matrixEl: $("#stage-matrix"),
+        showcaseDialog,
+        showcaseToolbar: $("#showcase-toolbar"),
+        showcaseWrap: $("#showcase-canvas-wrap"),
+        showcaseError: $("#showcase-error"),
+        hooks: {
+          api,
+          showToast,
+          onSoloViewport: (vp) => {
+            if (state.zoom) state.zoom.setViewport(vp);
+          },
+        },
+      });
+    }
+
+    if (window.StudioTelemetry) {
+      state.telemetry = window.StudioTelemetry.create({
+        profilesMount: $("#profiles-studio"),
+        dailyBudgetMount: $("#daily-budget-box"),
+        studyBudgetMount: $("#study-budget-box"),
+        profilePill: $("#profile-pill"),
+        profilePillText: $("#profile-pill-text"),
+        usageChip: $("#usage-chip"),
+        usageDialog,
+        usageLedgerMount: $("#usage-ledger-mount"),
+        multiplierHint: $("#multiplier-hint"),
+        hooks: {
+          api,
+          showToast,
+          getProjectId: () => state.projectId,
+          onOpenSettings: openSettings,
+          broadcastChange: (kind) => state.router && state.router.broadcast(kind),
+          readSettingsFormValues: () => ({
+            provider_url: $("#provider-url").value.trim(),
+            model: selectedModel(),
+            api_key: $("#provider-key").value,
+            clear_api_key: state.clearKeyNext,
+            vision_supported: $("#vision-supported").checked,
+            code_max_tokens: Number.parseInt($("#code-max-tokens").value, 10),
+            reasoning_effort: $("#reasoning-effort").value,
+            request_timeout: Number.parseInt($("#request-timeout").value, 10),
+          }),
+          applyProfileToSettingsForm: (prof) => {
+            const keyInput = $("#provider-key");
+            keyInput.value = "";
+            keyInput.type = "password";
+            state.clearKeyNext = false;
+            const keyToggle = $("#toggle-key-visibility");
+            if (keyToggle) {
+              keyToggle.textContent = "Show";
+              keyToggle.setAttribute("aria-pressed", "false");
+            }
+            if (!prof) {
+              state.selectedProfileSnapshot = null;
+              return;
+            }
+            state.selectedProfileSnapshot = {
+              id: prof.id,
+              provider_url: prof.provider_url || "",
+              model: prof.model || "",
+            };
+            $("#provider-preset").value = "custom";
+            $("#provider-url").value = prof.provider_url || "";
+            $("#provider-model").value = prof.model || "";
+            $("#vision-supported").checked = Boolean(prof.vision_supported);
+            $("#code-max-tokens").value = prof.code_max_tokens || 12000;
+            syncTokenPresets();
+            $("#reasoning-effort").value = prof.reasoning_effort || "";
+            $("#request-timeout").value = prof.request_timeout || 180;
+            $("#key-state").textContent = prof.has_api_key ? "Saved on profile" : "No key on profile";
+            $("#settings-test-result").hidden = true;
+            loadProviderModels(false);
+          },
+        },
+      });
+    }
+
+    if (window.StudioAssets) {
+      state.assetsStudio = window.StudioAssets.create({
+        quotaMount: $("#asset-quota-mount"),
+        assetsListEl: $("#project-assets-list"),
+        referenceBoxEl: $("#details-reference-box"),
+        refineAssetBtn: $("#refine-insert-asset"),
+        refineAssetPopover: $("#refine-asset-popover"),
+        hooks: {
+          api,
+          showToast,
+          onInsertAssetInPrompt: (asset) => {
+            const details = $("#details-dialog");
+            if (details.open) details.close();
+            if (state.panel) state.panel.show("edit");
+            const field = $("#refine-instruction");
+            const token = `Use attached file "${asset.name}" (studio-asset:${asset.id})`;
+            const nextVal = field.value.trim() ? field.value.trim() + "\n" + token : token;
+            setField(field, nextVal.slice(0, 2000));
+            fitField(field);
+            field.focus();
+          },
+          onAssetsMutated: async (pid) => {
+            await refreshProjectAssets(pid, state.viewEpoch);
+            if (state.router) state.router.broadcast("study-changed", { projectId: pid });
+          },
+          onReferenceMutated: async (pid) => {
+            await reloadProjectAfterOperation(pid, state.viewEpoch);
+            populateDetailsDialog();
+            if (state.router) state.router.broadcast("study-changed", { projectId: pid });
+          },
+        },
+      });
+    }
+
+    if (window.StudioRouter) {
+      state.router = window.StudioRouter.create({
+        exportArchiveBtn: $("#export-archive"),
+        importWelcomeBtn: $("#import-study-welcome"),
+        importMenuBtn: $("#import-project-menu-btn"),
+        importInputEl: $("#import-archive-input"),
+        hooks: {
+          showToast,
+          getProjectId: () => state.projectId,
+          getProjectSlug: currentStudySlug,
+          onArchiveImported: async (payload) => {
+            await loadProjects().catch(() => {});
+            if (payload && payload.project_id) {
+              await openProject(payload.project_id);
+              showToast(`Imported study “${payload.title || "Restored study"}”.`);
+            }
+          },
+          onRouteNavigate: async (routeInfo) => {
+            if (routeInfo.route === "welcome") {
+              showWelcome();
+              return;
+            }
+            if (routeInfo.projectId && routeInfo.projectId !== state.projectId) {
+              await openProject(routeInfo.projectId);
+            }
+            if (routeInfo.route === "study") {
+              state.showDirections = Boolean(routeInfo.directions || !state.activeRevisionId);
+              syncView();
+              return;
+            }
+            if (routeInfo.revisionId && routeInfo.revisionId !== state.activeRevisionId) {
+              if (projectHasRevision(state.project, routeInfo.revisionId)) {
+                await openRevision(routeInfo.revisionId, false);
+              } else {
+                syncRouterUrl(true);
+                return;
+              }
+            }
+            if (routeInfo.vp && state.zoom) state.zoom.setViewport(routeInfo.vp);
+            if (routeInfo.view && ["preview", "compare", "source", "board"].includes(routeInfo.view)) {
+              if (routeInfo.view === "compare") openCompareWith(routeInfo.against);
+              else switchView(routeInfo.view);
+            }
+          },
+          onBroadcastMessage: async (msg) => {
+            if (msg.type === "theme-changed" && (msg.theme === "light" || msg.theme === "dark")) {
+              document.documentElement.dataset.theme = msg.theme;
+              const dark = msg.theme === "dark";
+              $("#theme-toggle").setAttribute("aria-pressed", String(dark));
+              $("#theme-toggle").textContent = "Theme: " + (dark ? "Dark" : "Light");
+            } else if (msg.type === "settings-changed") {
+              await loadSettings();
+              if (state.telemetry) state.telemetry.refreshProfiles();
+            } else if (msg.type === "study-deleted") {
+              state.projectCache.delete(msg.projectId);
+              await loadProjects().catch(() => {});
+              if (msg.projectId && msg.projectId === state.projectId) showWelcome();
+            } else if (msg.type === "study-changed") {
+              state.projectCache.delete(msg.projectId);
+              await loadProjects().catch(() => {});
+              if (msg.projectId && msg.projectId === state.projectId && !state.busy) {
+                await reloadProjectAfterOperation(msg.projectId, state.viewEpoch);
+                if (msg.revisionId && msg.revisionId !== state.activeRevisionId) {
+                  await openRevision(msg.revisionId, false);
+                }
+              }
+            }
+          },
+        },
+      });
+    }
+  }
+
   async function boot() {
     bindEvents();
     setupFields();
@@ -3600,11 +4985,44 @@ const VERDICTS = { ship: "Ready to ship", improve: "Worth improving", broken: "B
     setupMenus();
     setupWorkspace();
     setupColors();
+    setupWorkbenchModules();
+    setupSliders();
+    setupBriefDropAndPaste();
+    setupSourceSearch();
+    setupCommandPalette();
+    setupShortcuts();
     await loadSettings();
+    if (state.telemetry) state.telemetry.refreshProfiles();
     try {
       await loadProjects();
-      const projectId = readPref("studio-project-id");
-      if (projectId) await openProject(projectId);
+      const initialRoute = state.router ? state.router.parseInitialRoute() : { route: "welcome" };
+      if (initialRoute.route === "revision" && initialRoute.projectId) {
+        await state.router.withSuppressedPush(async () => {
+          await openProject(initialRoute.projectId);
+          if (initialRoute.revisionId && initialRoute.revisionId !== state.activeRevisionId) {
+            if (projectHasRevision(state.project, initialRoute.revisionId)) {
+              await openRevision(initialRoute.revisionId, false);
+            }
+          }
+          if (initialRoute.vp && state.zoom) state.zoom.setViewport(initialRoute.vp);
+          if (initialRoute.view === "compare") openCompareWith(initialRoute.against);
+          else if (initialRoute.view && ["preview", "source", "board"].includes(initialRoute.view)) {
+            switchView(initialRoute.view);
+          }
+        });
+        syncRouterUrl(true);
+      } else if (initialRoute.route === "study" && initialRoute.projectId) {
+        await state.router.withSuppressedPush(async () => {
+          await openProject(initialRoute.projectId);
+          if (initialRoute.directions) {
+            state.showDirections = true;
+            syncView();
+          }
+        });
+      } else {
+        const projectId = readPref("studio-project-id");
+        if (projectId) await openProject(projectId);
+      }
     } catch (error) {
       showToast(error.message);
     }

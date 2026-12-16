@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import time
@@ -156,6 +157,7 @@ class ProviderSettings:
     review_model: str = ""
     review_enabled: bool = True
     auto_improve: bool = False
+    auto_suggestions: bool = True
 
     @property
     def ready(self) -> bool:
@@ -212,9 +214,55 @@ def _valid_url(value: str) -> bool:
             and not parsed.query
             and not parsed.fragment
             and bool(parsed.path)
+            and (parsed.port is None or 0 < parsed.port <= 65535)
         )
     except ValueError:
         return False
+
+
+REASONING_EFFORTS = {"", "none", "low", "medium", "high", "max"}
+
+
+def _is_openrouter(provider_url: str) -> bool:
+    host = (urlsplit(provider_url).hostname or "").lower()
+    return host == "openrouter.ai" or host.endswith(".openrouter.ai")
+
+
+def _apply_reasoning(payload: dict, provider_url: str, effort: str) -> None:
+    payload.pop("reasoning", None)
+    payload.pop("reasoning_effort", None)
+    if not effort:
+        return
+    if _is_openrouter(provider_url):
+        if effort == "none":
+            payload["reasoning"] = {"enabled": False}
+        else:
+            payload["reasoning"] = {"effort": effort}
+    else:
+        payload["reasoning_effort"] = effort
+
+
+def _trailing_tag_prefix(text: str, tag: str) -> int:
+    limit = min(len(text), len(tag) - 1)
+    for size in range(limit, 0, -1):
+        if text.endswith(tag[:size]):
+            return size
+    return 0
+
+
+def _is_reasoning_loop(tail: str) -> bool:
+    """Detect an obvious stuck repetition loop in reasoning text before burning the whole budget."""
+    if len(tail) < 1600:
+        return False
+    window = tail[-1600:]
+    for unit in (48, 80, 140, 240):
+        sample = window[-unit:]
+        stripped = sample.strip()
+        if len(stripped) < 24 or len(set(stripped)) < 6:
+            continue
+        if window.count(sample) >= 4:
+            return True
+    return False
 
 
 def settings(root) -> ProviderSettings:
@@ -240,7 +288,7 @@ def settings(root) -> ProviderSettings:
     reasoning_effort = stored.get(
         "reasoning_effort", os.environ.get("STUDIO_REASONING_EFFORT", "")
     ).strip().lower()
-    if reasoning_effort not in {"", "low", "medium", "high", "max"}:
+    if reasoning_effort not in REASONING_EFFORTS:
         reasoning_effort = ""
     try:
         request_timeout = int(stored.get("request_timeout", os.environ.get("STUDIO_REQUEST_TIMEOUT", "180")))
@@ -271,9 +319,16 @@ def settings(root) -> ProviderSettings:
     )
     stored_improve = stored.get("auto_improve")
     auto_improve = stored_improve == "true" if stored_improve is not None else _env_bool("STUDIO_AUTO_IMPROVE")
+    stored_suggestions = stored.get("auto_suggestions")
+    env_suggestions = _env_optional_bool("STUDIO_AUTO_SUGGESTIONS")
+    auto_suggestions = (
+        stored_suggestions == "true"
+        if stored_suggestions is not None
+        else True if env_suggestions is None else env_suggestions
+    )
     return ProviderSettings(
         url, model, key, vision_enabled, code_max_tokens, reasoning_effort, auto_repair,
-        request_timeout, review_model, review_enabled, auto_improve,
+        request_timeout, review_model, review_enabled, auto_improve, auto_suggestions,
     )
 
 
@@ -297,7 +352,7 @@ def validate_settings(
         raise ValueError("Vision support must be selected explicitly.")
     if not isinstance(code_max_tokens, int) or isinstance(code_max_tokens, bool) or not 2000 <= code_max_tokens <= 128000:
         raise ValueError("Coding output tokens must be between 2000 and 128000.")
-    if reasoning_effort not in {"", "low", "medium", "high", "max"}:
+    if reasoning_effort not in REASONING_EFFORTS:
         raise ValueError("Choose an available reasoning effort or leave it empty.")
     if not isinstance(auto_repair, bool):
         raise ValueError("Automatic repair must be selected explicitly.")
@@ -336,58 +391,107 @@ def _http_error_message(status: int, body: bytes | str = "", api_key: str = "") 
         429: "Rate limit reached. Wait a moment and retry, or choose another model.",
     }
     hint = hints.get(status, "Retry in a moment." if status >= 500 else "")
-    detail = ""
-    if body:
-        text = body.decode("utf-8", errors="ignore") if isinstance(body, (bytes, bytearray)) else str(body)
-        try:
-            parsed = json.loads(text)
-            err = parsed.get("error") if isinstance(parsed, dict) else None
-            if isinstance(err, dict) and isinstance(err.get("message"), str):
-                detail = err["message"]
-            elif isinstance(err, str):
-                detail = err
-            elif isinstance(parsed, dict) and isinstance(parsed.get("message"), str):
-                detail = parsed["message"]
-        except ValueError:
-            pass
-    if detail:
-        detail = " ".join(detail.split())
-        if api_key and len(api_key) >= 6:
-            detail = detail.replace(api_key, "[redacted]")
-        detail = detail[:200].rstrip(".")
     base = f"The provider returned HTTP {status}."
-    parts = [base]
-    if detail:
-        parts.append(detail + ".")
-    if hint:
-        parts.append(hint)
-    return " ".join(parts)
+    return f"{base} {hint}" if hint else base
+
+
+def _int_or_none(value) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int) and value >= 0:
+        return value
+    return None
+
+
+def extract_usage(raw) -> dict | None:
+    """Normalize an OpenAI-compatible usage object without double-counting reasoning tokens."""
+    if not isinstance(raw, dict):
+        return None
+    prompt = _int_or_none(raw.get("prompt_tokens"))
+    if prompt is None:
+        prompt = _int_or_none(raw.get("input_tokens"))
+    completion = _int_or_none(raw.get("completion_tokens"))
+    if completion is None:
+        completion = _int_or_none(raw.get("output_tokens"))
+    reasoning = None
+    details = raw.get("completion_tokens_details") or raw.get("output_tokens_details")
+    if isinstance(details, dict):
+        reasoning = _int_or_none(details.get("reasoning_tokens"))
+    if reasoning is None:
+        reasoning = _int_or_none(raw.get("reasoning_tokens"))
+    if prompt is None and completion is None and reasoning is None:
+        return None
+    return {
+        "prompt_tokens": prompt,
+        "completion_tokens": completion,
+        "reasoning_tokens": reasoning,
+    }
 
 
 async def _post_stream(
-    config: ProviderSettings, headers: dict, payload: dict, on_delta, reasoning_limit: int | None = None
+    config: ProviderSettings,
+    headers: dict,
+    payload: dict,
+    on_delta,
+    reasoning_limit: int | None = None,
+    *,
+    include_usage: bool = True,
+    attempt_meta: dict | None = None,
 ) -> tuple[int, object, object, bytes]:
     pieces: list[str] = []
     finish_reason = None
     reasoning_chars = 0
+    reasoning_tail = ""
+    next_loop_check = 6000
     in_think_tag = False
+    pending_tag = ""
+    last_usage: dict | None = None
+    reported_model: str | None = None
 
     def partial() -> str | None:
         text = "".join(pieces)
         return text if text.strip() else None
 
+    def record_reasoning(chunk: str) -> bool:
+        nonlocal reasoning_chars, reasoning_tail, next_loop_check
+        on_delta(chunk, reasoning=True)
+        if not chunk:
+            return False
+        reasoning_chars += len(chunk)
+        if not pieces:
+            reasoning_tail = (reasoning_tail + chunk)[-2400:]
+            if reasoning_limit and reasoning_chars // 4 > reasoning_limit:
+                return True
+            if reasoning_limit and reasoning_chars >= next_loop_check:
+                next_loop_check = reasoning_chars + 2000
+                if _is_reasoning_loop(reasoning_tail):
+                    return True
+        return False
+
+    body = dict(payload, stream=True)
+    if include_usage and "stream_options" not in body:
+        body["stream_options"] = {"include_usage": True}
+
     try:
         async with httpx.AsyncClient(timeout=config.request_timeout) as client:
             async with client.stream(
-                "POST", config.provider_url, headers=headers, json=dict(payload, stream=True)
+                "POST", config.provider_url, headers=headers, json=body
             ) as response:
                 if response.status_code >= 400:
                     return response.status_code, "", None, await response.aread()
                 if "text/event-stream" not in response.headers.get("content-type", ""):
                     try:
-                        content, finish_reason = _completion_parts(json.loads(await response.aread()))
+                        parsed = json.loads(await response.aread())
+                        content, finish_reason = _completion_parts(parsed)
                     except ValueError as exc:
                         raise ProviderError("The provider returned a response that was not JSON.") from exc
+                    if isinstance(parsed, dict):
+                        last_usage = extract_usage(parsed.get("usage"))
+                        if isinstance(parsed.get("model"), str):
+                            reported_model = parsed["model"]
+                    if attempt_meta is not None:
+                        attempt_meta["usage"] = last_usage
+                        attempt_meta["reported_model"] = reported_model
                     if isinstance(content, str):
                         on_delta(content)
                     return response.status_code, content, finish_reason, b""
@@ -401,63 +505,98 @@ async def _post_stream(
                         event = json.loads(data)
                     except ValueError:
                         continue
+                    if isinstance(event, dict):
+                        if isinstance(event.get("model"), str) and event["model"]:
+                            reported_model = event["model"]
+                        usage_candidate = extract_usage(event.get("usage"))
+                        if usage_candidate is not None:
+                            last_usage = usage_candidate
                     choices = event.get("choices") if isinstance(event, dict) else None
                     if not choices or not isinstance(choices[0], dict):
                         continue
                     delta = choices[0].get("delta") or {}
+                    thought = delta.get("reasoning_content") or delta.get("reasoning")
+                    if not thought and isinstance(delta.get("reasoning_details"), list):
+                        thought = "".join(
+                            str(item.get("text") or item.get("summary") or "")
+                            for item in delta["reasoning_details"]
+                            if isinstance(item, dict)
+                        )
+                    if thought:
+                        if record_reasoning(thought if isinstance(thought, str) else ""):
+                            if attempt_meta is not None:
+                                attempt_meta["usage"] = last_usage
+                                attempt_meta["reported_model"] = reported_model
+                            return 200, "", REASONING_LIMIT, b""
                     piece = delta.get("content")
                     if isinstance(piece, str) and piece:
-                        if not in_think_tag and "<think>" in piece:
-                            before, rest = piece.split("<think>", 1)
-                            if before:
-                                pieces.append(before)
-                                on_delta(before)
-                            in_think_tag = True
-                            piece = rest
-                        if in_think_tag:
-                            if "</think>" in piece:
-                                thought_part, after = piece.split("</think>", 1)
-                                if thought_part:
-                                    on_delta(thought_part, reasoning=True)
-                                    reasoning_chars += len(thought_part)
-                                in_think_tag = False
-                                if after:
-                                    pieces.append(after)
-                                    on_delta(after)
+                        buf = pending_tag + piece
+                        pending_tag = ""
+                        while buf:
+                            if not in_think_tag:
+                                idx = buf.find("<think>")
+                                if idx >= 0:
+                                    before = buf[:idx]
+                                    if before:
+                                        pieces.append(before)
+                                        on_delta(before)
+                                    in_think_tag = True
+                                    buf = buf[idx + len("<think>") :]
+                                else:
+                                    hold = _trailing_tag_prefix(buf, "<think>")
+                                    emit = buf[: len(buf) - hold] if hold else buf
+                                    if emit:
+                                        pieces.append(emit)
+                                        on_delta(emit)
+                                    pending_tag = buf[len(buf) - hold :] if hold else ""
+                                    buf = ""
                             else:
-                                if piece:
-                                    on_delta(piece, reasoning=True)
-                                    reasoning_chars += len(piece)
-                                if reasoning_limit and not pieces and reasoning_chars // 4 > reasoning_limit:
-                                    return 200, "", REASONING_LIMIT, b""
-                        else:
-                            pieces.append(piece)
-                            on_delta(piece)
-                    else:
-                        thought = delta.get("reasoning_content") or delta.get("reasoning")
-                        if not thought and isinstance(delta.get("reasoning_details"), list):
-                            thought = "".join(
-                                str(item.get("text") or item.get("summary") or "")
-                                for item in delta["reasoning_details"]
-                                if isinstance(item, dict)
-                            )
-                        if thought:
-                            on_delta(thought if isinstance(thought, str) else "", reasoning=True)
-                            if isinstance(thought, str):
-                                reasoning_chars += len(thought)
-                            # Stop a reply that reasons past its limit without starting the answer.
-                            if reasoning_limit and not pieces and reasoning_chars // 4 > reasoning_limit:
-                                return 200, "", REASONING_LIMIT, b""
+                                idx = buf.find("</think>")
+                                if idx >= 0:
+                                    thought_part = buf[:idx]
+                                    if thought_part and record_reasoning(thought_part):
+                                        if attempt_meta is not None:
+                                            attempt_meta["usage"] = last_usage
+                                            attempt_meta["reported_model"] = reported_model
+                                        return 200, "", REASONING_LIMIT, b""
+                                    in_think_tag = False
+                                    buf = buf[idx + len("</think>") :]
+                                else:
+                                    hold = _trailing_tag_prefix(buf, "</think>")
+                                    emit = buf[: len(buf) - hold] if hold else buf
+                                    if emit and record_reasoning(emit):
+                                        if attempt_meta is not None:
+                                            attempt_meta["usage"] = last_usage
+                                            attempt_meta["reported_model"] = reported_model
+                                        return 200, "", REASONING_LIMIT, b""
+                                    pending_tag = buf[len(buf) - hold :] if hold else ""
+                                    buf = ""
                     if choices[0].get("finish_reason"):
                         finish_reason = choices[0]["finish_reason"]
+                if pending_tag:
+                    if in_think_tag:
+                        record_reasoning(pending_tag)
+                    else:
+                        pieces.append(pending_tag)
+                        on_delta(pending_tag)
+                    pending_tag = ""
     except httpx.TimeoutException as exc:
+        if attempt_meta is not None:
+            attempt_meta["usage"] = last_usage
+            attempt_meta["reported_model"] = reported_model
         raise ProviderError(
             "The provider stopped sending data for " + str(config.request_timeout)
             + " seconds. Raise the request timeout in Settings or choose a faster model.",
             partial(),
         ) from exc
     except httpx.RequestError as exc:
+        if attempt_meta is not None:
+            attempt_meta["usage"] = last_usage
+            attempt_meta["reported_model"] = reported_model
         raise ProviderError("The provider connection dropped before the reply finished.", partial()) from exc
+    if attempt_meta is not None:
+        attempt_meta["usage"] = last_usage
+        attempt_meta["reported_model"] = reported_model
     return 200, "".join(pieces), finish_reason, b""
 
 
@@ -475,6 +614,100 @@ def _with_short_reasoning(messages: list[dict]) -> list[dict]:
     return [{"role": "system", "content": SHORT_REASONING.strip()}, *messages]
 
 
+def _should_strip_params(err_lower: str, payload: dict) -> tuple[bool, bool]:
+    """Return (drop_temperature, drop_reasoning) for a 400/422 compatibility retry."""
+    drop_temp = "temperature" in payload and "temperature" in err_lower
+    has_reasoning = "reasoning" in payload or "reasoning_effort" in payload
+    drop_reasoning = has_reasoning and any(
+        needle in err_lower for needle in ("reasoning", "effort", "thinking", "unsupported", "unknown", "invalid")
+    )
+    if drop_reasoning and "temperature" in payload and "reasoning" in err_lower:
+        drop_temp = True
+    return drop_temp, drop_reasoning
+
+
+def _confirmed_rejection(status: int) -> bool:
+    # Server errors and gateway timeouts can arrive after upstream work started.
+    return status in {400, 401, 402, 403, 404, 405, 413, 415, 422, 429}
+
+
+async def _stream_compat(
+    config: ProviderSettings,
+    headers: dict,
+    payload: dict,
+    on_delta,
+    limit: int | None,
+    *,
+    attempt_observer=None,
+    attempt_counter: list[int] | None = None,
+) -> tuple[int, object, object, bytes, dict]:
+    include_usage = True
+    counter = attempt_counter if attempt_counter is not None else [0]
+
+    async def invoke() -> tuple[int, object, object, bytes, dict]:
+        counter[0] += 1
+        attempt_no = counter[0]
+        meta: dict = {"usage": None, "reported_model": None}
+        handle = attempt_observer.before_attempt(attempt_no, payload) if attempt_observer else None
+        try:
+            status, content, finish_reason, err_body = await _post_stream(
+                config,
+                headers,
+                payload,
+                on_delta,
+                limit,
+                include_usage=include_usage,
+                attempt_meta=meta,
+            )
+        except (Exception, asyncio.CancelledError):
+            if attempt_observer:
+                attempt_observer.after_attempt(
+                    handle,
+                    status=0,
+                    usage=meta.get("usage"),
+                    reported_model=meta.get("reported_model"),
+                    outcome="unknown",
+                )
+            raise
+        if attempt_observer:
+            outcome = (
+                "rejected"
+                if _confirmed_rejection(status)
+                else "reported"
+                if meta.get("usage") is not None
+                else "unknown"
+            )
+            attempt_observer.after_attempt(
+                handle,
+                status=status,
+                usage=meta.get("usage"),
+                reported_model=meta.get("reported_model"),
+                outcome=outcome,
+            )
+        return status, content, finish_reason, err_body, meta
+
+    status, content, finish_reason, err_body, meta = await invoke()
+    if include_usage and status in {400, 422}:
+        err_lower = err_body.decode("utf-8", errors="ignore").lower()
+        if "stream_options" in err_lower or "include_usage" in err_lower:
+            include_usage = False
+            status, content, finish_reason, err_body, meta = await invoke()
+    if "response_format" in payload and status in {400, 404, 422}:
+        payload.pop("response_format", None)
+        status, content, finish_reason, err_body, meta = await invoke()
+    if status in {400, 422}:
+        err_lower = err_body.decode("utf-8", errors="ignore").lower()
+        drop_temp, drop_reasoning = _should_strip_params(err_lower, payload)
+        if drop_temp or drop_reasoning:
+            if drop_temp:
+                payload.pop("temperature", None)
+            if drop_reasoning:
+                payload.pop("reasoning", None)
+                payload.pop("reasoning_effort", None)
+            status, content, finish_reason, err_body, meta = await invoke()
+    return status, content, finish_reason, err_body, meta
+
+
 async def chat_completion(
     config: ProviderSettings,
     messages: list[dict],
@@ -482,6 +715,8 @@ async def chat_completion(
     max_tokens: int,
     json_schema: dict | None = None,
     on_delta=None,
+    reasoning_limit: int | None = None,
+    attempt_observer=None,
 ) -> dict:
     headers = {"Content-Type": "application/json"}
     if config.api_key:
@@ -495,73 +730,109 @@ async def chat_completion(
         "temperature": 0.7,
         "max_tokens": max_tokens,
     }
-    if config.reasoning_effort:
-        host = urlsplit(config.provider_url).hostname or ""
-        if host.lower() == "openrouter.ai" or host.lower().endswith(".openrouter.ai"):
-            payload["reasoning"] = {"effort": config.reasoning_effort}
-        else:
-            payload["reasoning_effort"] = config.reasoning_effort
+    _apply_reasoning(payload, config.provider_url, config.reasoning_effort)
     if json_schema:
         payload["response_format"] = {
             "type": "json_schema",
             "json_schema": {"name": json_schema["name"], "strict": True, "schema": json_schema["schema"]},
         }
+    attempt_counter = [0]
+    usage_data: dict | None = None
+    reported_model: str | None = None
     if on_delta:
-        limit = min(max_tokens // 2, REASONING_CAP)
-        status, content, finish_reason, err_body = await _post_stream(config, headers, payload, on_delta, limit)
-        if json_schema and status in {400, 404, 422}:
-            payload.pop("response_format", None)
-            status, content, finish_reason, err_body = await _post_stream(config, headers, payload, on_delta, limit)
-        if status in {400, 422} and "temperature" in payload:
-            err_lower = err_body.decode("utf-8", errors="ignore").lower()
-            if "temperature" in err_lower or "reasoning" in err_lower:
-                payload.pop("temperature", None)
-                if "reasoning" in err_lower:
-                    payload.pop("reasoning", None)
-                    payload.pop("reasoning_effort", None)
-                status, content, finish_reason, err_body = await _post_stream(config, headers, payload, on_delta, limit)
+        limit = min(reasoning_limit, REASONING_CAP) if reasoning_limit else min(max_tokens // 2, REASONING_CAP)
+        status, content, finish_reason, err_body, meta = await _stream_compat(
+            config,
+            headers,
+            payload,
+            on_delta,
+            limit,
+            attempt_observer=attempt_observer,
+            attempt_counter=attempt_counter,
+        )
         if finish_reason == REASONING_LIMIT:
-            payload["messages"] = _with_short_reasoning(messages)
-            host = (urlsplit(config.provider_url).hostname or "").lower()
-            if config.reasoning_effort != "low":
-                if host == "openrouter.ai" or host.endswith(".openrouter.ai"):
-                    payload["reasoning"] = {"effort": "low"}
-                else:
-                    payload["reasoning_effort"] = "low"
-            status, content, finish_reason, err_body = await _post_stream(config, headers, payload, on_delta, limit)
+            if config.reasoning_effort in {"medium", "high", "max"}:
+                fallbacks = [("low", min(limit, 6000)), ("none", min(limit, 4000))]
+            elif config.reasoning_effort in {"", "low"}:
+                fallbacks = [("none", min(limit, 6000))]
+            else:
+                fallbacks = [("", min(limit, 6000))]
+            for next_effort, step_limit in fallbacks:
+                payload["messages"] = _with_short_reasoning(messages)
+                _apply_reasoning(payload, config.provider_url, next_effort)
+                status, content, finish_reason, err_body, meta = await _stream_compat(
+                    config,
+                    headers,
+                    payload,
+                    on_delta,
+                    step_limit,
+                    attempt_observer=attempt_observer,
+                    attempt_counter=attempt_counter,
+                )
+                if status >= 400 or finish_reason != REASONING_LIMIT:
+                    break
+        usage_data = meta.get("usage")
+        reported_model = meta.get("reported_model")
         if status >= 400:
             raise ProviderError(_http_error_message(status, err_body, config.api_key))
         if finish_reason == REASONING_LIMIT:
             raise ProviderError(
                 "The model reasoned for about " + str(limit) + " tokens without starting the answer,"
-                " two times. Choose a lower reasoning effort or another model in Settings."
+                " two times. Set Reasoning to Off or choose another model in Settings."
             )
     else:
-        response = await _post(config, headers, payload)
-        if json_schema and response.status_code in {400, 404, 422}:
+        async def invoke_post() -> httpx.Response:
+            attempt_counter[0] += 1
+            handle = attempt_observer.before_attempt(attempt_counter[0], payload) if attempt_observer else None
+            try:
+                resp = await _post(config, headers, payload)
+            except (Exception, asyncio.CancelledError):
+                if attempt_observer:
+                    attempt_observer.after_attempt(handle, status=0, usage=None, reported_model=None, outcome="unknown")
+                raise
+            if attempt_observer:
+                parsed_body = None
+                try:
+                    parsed_body = resp.json() if resp.status_code < 400 else None
+                except ValueError:
+                    parsed_body = None
+                u = extract_usage(parsed_body.get("usage")) if isinstance(parsed_body, dict) else None
+                rm = parsed_body.get("model") if isinstance(parsed_body, dict) and isinstance(parsed_body.get("model"), str) else None
+                outcome = "rejected" if _confirmed_rejection(resp.status_code) else ("reported" if u is not None else "unknown")
+                attempt_observer.after_attempt(handle, status=resp.status_code, usage=u, reported_model=rm, outcome=outcome)
+            return resp
+
+        response = await invoke_post()
+        if "response_format" in payload and response.status_code in {400, 404, 422}:
             payload.pop("response_format", None)
-            response = await _post(config, headers, payload)
-        if response.status_code in {400, 422} and "temperature" in payload:
+            response = await invoke_post()
+        if response.status_code in {400, 422}:
             err_lower = response.text.lower()
-            if "temperature" in err_lower or "reasoning" in err_lower:
-                payload.pop("temperature", None)
-                if "reasoning" in err_lower:
+            drop_temp, drop_reasoning = _should_strip_params(err_lower, payload)
+            if drop_temp or drop_reasoning:
+                if drop_temp:
+                    payload.pop("temperature", None)
+                if drop_reasoning:
                     payload.pop("reasoning", None)
                     payload.pop("reasoning_effort", None)
-                response = await _post(config, headers, payload)
+                response = await invoke_post()
         if response.status_code >= 400:
             raise ProviderError(_http_error_message(response.status_code, response.content, config.api_key))
         try:
-            payload = response.json()
+            body_json = response.json()
         except ValueError as exc:
             raise ProviderError("The provider returned a response that was not JSON.") from exc
-        content, finish_reason = _completion_parts(payload)
+        if isinstance(body_json, dict):
+            usage_data = extract_usage(body_json.get("usage"))
+            if isinstance(body_json.get("model"), str):
+                reported_model = body_json["model"]
+        content, finish_reason = _completion_parts(body_json)
     if finish_reason == "length":
         partial = content if isinstance(content, str) and content.strip() else None
         if not partial:
             raise ProviderError(
                 "The model used its whole output limit (" + str(max_tokens) + " tokens) on reasoning"
-                " and wrote no answer. Choose a lower reasoning effort or another model in Settings."
+                " and wrote no answer. Set Reasoning to Off or choose another model in Settings."
             )
         can_raise = max_tokens == config.code_max_tokens and max_tokens < 128000
         raise ProviderError(
@@ -579,7 +850,12 @@ async def chat_completion(
         content = "\n".join(text_parts)
     if not isinstance(content, str) or not content.strip():
         raise ProviderError("The provider returned an empty chat message.")
-    return {"content": content, "model": config.model}
+    result = {"content": content, "model": config.model}
+    if reported_model:
+        result["reported_model"] = reported_model
+    if usage_data is not None:
+        result["usage"] = usage_data
+    return result
 
 
 def models_url(chat_url: str) -> str:
@@ -635,7 +911,7 @@ async def list_models(chat_url: str, api_key: str = "", *, force_refresh: bool =
     return models
 
 
-async def test_connection(config: ProviderSettings) -> dict:
+async def test_connection(config: ProviderSettings, *, attempt_observer=None) -> dict:
     """Verify URL, API key, and model with a minimal chat completion."""
     probe = ProviderSettings(
         provider_url=config.provider_url,
@@ -643,15 +919,17 @@ async def test_connection(config: ProviderSettings) -> dict:
         api_key=config.api_key,
         vision_supported=config.vision_supported,
         code_max_tokens=config.code_max_tokens,
-        reasoning_effort="",
+        reasoning_effort="none",
         auto_repair=config.auto_repair,
         request_timeout=min(config.request_timeout, 25),
     )
     started = time.monotonic()
+    kwargs = {"attempt_observer": attempt_observer} if attempt_observer is not None else {}
     await chat_completion(
         probe,
         [{"role": "user", "content": "Reply with OK."}],
-        max_tokens=16,
+        max_tokens=64,
+        **kwargs,
     )
     return {"ok": True, "model": config.model, "latency_ms": round((time.monotonic() - started) * 1000)}
 

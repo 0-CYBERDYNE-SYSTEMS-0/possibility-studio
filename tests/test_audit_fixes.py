@@ -600,3 +600,20 @@ def test_failed_refine_preserves_ready_status_on_alternative(client, monkeypatch
     with store.connect(client.app.state.data_dir) as db:
         alt_status = db.execute("SELECT status FROM alternatives WHERE id = ?", (alt_id,)).fetchone()["status"]
     assert alt_status == "ready"
+
+
+def test_preview_inspector_forwarding_and_dom_integrity():
+    bare = "<!doctype html><html><head></head><body><section data-component='hero'>Hi</section></body></html>"
+    rendered = artifact.preview_html(bare)
+    assert "possibility-studio-command" in rendered
+    assert "possibility-studio-step-rev" in rendered
+    assert "pulsePick" in rendered
+
+    static_dir = Path(app_module.__file__).resolve().parent / "static"
+    html = (static_dir / "index.html").read_text(encoding="utf-8")
+    js = (static_dir / "app.js").read_text(encoding="utf-8")
+    ids = re.findall(r'\bid="([^"]+)"', html)
+    assert len(ids) == len(set(ids)), "Duplicate IDs in index.html"
+    missing = set(re.findall(r'\$\(\s*"#([a-zA-Z0-9_-]+)"\s*\)', js)) - set(ids)
+    assert not missing, f"Missing IDs in index.html: {sorted(missing)}"
+
