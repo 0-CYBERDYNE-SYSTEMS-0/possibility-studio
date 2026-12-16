@@ -16,8 +16,8 @@ from studio import shares as shares_mod
 from studio.artifact import PREVIEW_CSP, validate_html
 from studio.assets import render_assets
 from studio.formatter import format_html
-from tests.test_skills import build_revision, install_skill_mock, make_skill, skill_payload
-from tests.test_workflow import ORIGIN, configure_provider as configure, wait_for_operation as wait_operation
+from test_skills import build_revision, install_skill_mock, make_skill, skill_payload
+from test_workflow import ORIGIN, configure_provider as configure, wait_for_operation as wait_operation
 
 SAMPLE_HTML_A = (
     "<!doctype html><html><head><meta charset='utf-8'><title>Studio A</title>"
