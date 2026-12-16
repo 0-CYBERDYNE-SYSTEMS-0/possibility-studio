@@ -106,6 +106,9 @@
       }
 
       const actions = el("div", "profiles-actions");
+      const recBtn = el("button", "button-secondary", "✦ Recommended");
+      recBtn.type = "button";
+      recBtn.title = "Load recommended output tokens, reasoning, timeout, and vision settings for this model";
       const saveNewBtn = el("button", "button-secondary", "+ Save as profile");
       saveNewBtn.type = "button";
       const updateBtn = el("button", "button-secondary", "Update profile");
@@ -114,11 +117,40 @@
       const delBtn = el("button", "button-secondary", "Delete");
       delBtn.type = "button";
       delBtn.hidden = !selectedProfileId;
-      actions.append(saveNewBtn, updateBtn, delBtn);
+      actions.append(recBtn, saveNewBtn, updateBtn, delBtn);
       bar.append(sel, actions);
       profilesMount.append(bar);
 
       const currentProf = profiles.find((p) => p.id === selectedProfileId) || null;
+
+      recBtn.addEventListener("click", async () => {
+        const formVals = hooks.readSettingsFormValues ? hooks.readSettingsFormValues() : {};
+        const url = (formVals.provider_url || (currentProf && currentProf.provider_url) || "").trim();
+        const model = (formVals.model || (currentProf && currentProf.model) || "").trim();
+        if (!model) {
+          hooks.showToast("Select or enter a model ID first.");
+          return;
+        }
+        recBtn.disabled = true;
+        try {
+          if (hooks.applyRecommendedForProfileModel) {
+            await hooks.applyRecommendedForProfileModel(url, model);
+          } else {
+            const params = new URLSearchParams({ provider_url: url, model });
+            await hooks.api("/api/model-recommendations?" + params.toString());
+          }
+          const shortModel = model.split("/").pop() || model;
+          hooks.showToast(
+            selectedProfileId
+              ? `Loaded recommended settings for ${shortModel} — click Update profile to save.`
+              : `Loaded recommended settings for ${shortModel}.`
+          );
+        } catch (error) {
+          hooks.showToast(error.message || "Could not load model recommendations.");
+        } finally {
+          recBtn.disabled = false;
+        }
+      });
 
       const namePriceBox = el("div", "pricing-grid");
       const nameWrap = el("div");

@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import uuid
+from dataclasses import replace as dc_replace
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
@@ -38,9 +39,11 @@ from .assets import (
 )
 from .checks import browser_check, capture_views, screenshot_page
 from .provider import (
+    CONTINUE_PROMPT,
     PROVIDER_PRESETS,
     ProviderError,
     ProviderSettings,
+    _stitch_continuation,
     chat_completion,
     list_models,
     normalize_provider_url,
@@ -50,6 +53,7 @@ from .provider import (
 )
 from . import enhance as enhance_tools
 from . import handoff as handoff_tools
+from . import model_meta
 from . import profiles as profile_store
 from . import skills as skill_tools
 from . import telemetry
@@ -236,6 +240,12 @@ class SkillInput(BaseModel):
 
 class SkillEditInput(BaseModel):
     skill_md: str = Field(min_length=1, max_length=60000)
+
+
+class ContinueOperationInput(BaseModel):
+    mode: Literal["auto", "continue_draft", "retry_safe"] = "auto"
+    reasoning_effort: Literal["", "none", "low"] | None = None
+    boost_tokens: bool = True
 
 
 class EnhanceInput(BaseModel):
@@ -446,6 +456,8 @@ async def _call_metered_chat(
     operation_id: str | None = None,
     revision_id: str | None = None,
     review_id: str | None = None,
+    auto_continue: int = 0,
+    drop_json_schema: bool = False,
 ) -> dict:
     observer = _MeteredObserver(
         root,
@@ -457,17 +469,30 @@ async def _call_metered_chat(
         review_id=review_id,
     )
     kwargs: dict[str, Any] = {"max_tokens": max_tokens}
-    if json_schema is not None:
+    if json_schema is not None and not drop_json_schema:
         kwargs["json_schema"] = json_schema
     if on_delta is not None:
         kwargs["on_delta"] = on_delta
     if reasoning_limit is not None:
         kwargs["reasoning_limit"] = reasoning_limit
     sig = inspect.signature(chat_completion)
-    accepts_observer = (
-        "attempt_observer" in sig.parameters
-        or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
-    )
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+    accepts_observer = "attempt_observer" in sig.parameters or has_var_kw
+    accepts_resilience = "compat" in sig.parameters or has_var_kw
+    if accepts_resilience:
+        compat = model_meta.load_compat(root, profile.settings.provider_url, profile.settings.model)
+        rec = model_meta.recommend_model_settings(
+            profile.settings.provider_url,
+            profile.settings.model,
+            compat=compat,
+        )
+        kwargs["auto_continue"] = auto_continue
+        kwargs["compat"] = compat
+        kwargs["recommended_cap"] = rec["reasoning_cap_tokens"]
+        kwargs["reasoning_wire_style"] = (rec.get("compat") or {}).get("reasoning_wire_style", "")
+        kwargs["on_compat_learned"] = lambda patch: model_meta.save_compat(
+            root, profile.settings.provider_url, profile.settings.model, **patch
+        )
     if accepts_observer:
         kwargs["attempt_observer"] = observer
         return await chat_completion(profile.settings, messages, **kwargs)
@@ -493,6 +518,17 @@ async def _call_metered_chat(
 def _operation_public(row, root: Path | None = None) -> dict[str, Any]:
     result = json_load(row["result_json"])
     error_code = result.get("error_code") if isinstance(result, dict) else None
+    has_partial = bool(row["partial_output"])
+    can_continue = (
+        row["status"] in {"failed", "interrupted"}
+        and row["kind"] in {"prototype", "refine", "directions", "skill"}
+    )
+    partial_is_truncation = error_code in {"output_limit", "timeout", "connection"}
+    continue_mode = (
+        "continue_draft"
+        if (can_continue and has_partial and partial_is_truncation and row["kind"] in {"prototype", "refine"})
+        else ("retry_safe" if can_continue else None)
+    )
     payload: dict[str, Any] = {
         "id": row["id"],
         "kind": row["kind"],
@@ -504,7 +540,9 @@ def _operation_public(row, root: Path | None = None) -> dict[str, Any]:
         "model": row["model"],
         "provider_url": row["provider_url"],
         "result": result,
-        "has_partial": bool(row["partial_output"]),
+        "has_partial": has_partial,
+        "can_continue": can_continue,
+        "continue_mode": continue_mode,
         "progress": live.snapshot(row["id"]) if row["status"] == "running" else None,
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
@@ -643,6 +681,21 @@ async def _run_operation(app: FastAPI, operation_id: str) -> None:
                 role = "auxiliary" if kind == "directions" else "main"
                 resolved = profile_store.resolve_role(root, role)
                 config = resolved.settings
+                override_effort = request_data.get("_override_reasoning_effort")
+                boost_tokens = request_data.get("_boost_max_tokens")
+                if override_effort is not None or boost_tokens:
+                    config = dc_replace(
+                        config,
+                        reasoning_effort=(
+                            str(override_effort) if override_effort is not None else config.reasoning_effort
+                        ),
+                        code_max_tokens=(
+                            max(config.code_max_tokens, min(128000, int(boost_tokens)))
+                            if boost_tokens
+                            else config.code_max_tokens
+                        ),
+                    )
+                    resolved = dc_replace(resolved, settings=config)
                 model = config.model
                 provider_url = config.provider_url
                 db.execute(
@@ -700,6 +753,8 @@ async def _run_operation(app: FastAPI, operation_id: str) -> None:
                     assets=request_data["_assets"] if "_assets" in request_data else asset_snapshot(root, project_id),
                     operation_id=operation_id,
                     resolved_profile=resolved,
+                    continue_from_partial=request_data.get("_continue_from_partial"),
+                    drop_json_schema=bool(request_data.get("_drop_json_schema")),
                 )
                 _set_operation_stage(root, operation_id, "saving")
                 revision_id = _publish_revision(
@@ -773,6 +828,8 @@ async def _run_operation(app: FastAPI, operation_id: str) -> None:
                     assets=request_data["_assets"] if "_assets" in request_data else _refinement_assets(root, parent),
                     operation_id=operation_id,
                     resolved_profile=resolved,
+                    continue_from_partial=request_data.get("_continue_from_partial"),
+                    drop_json_schema=bool(request_data.get("_drop_json_schema")),
                 )
                 _set_operation_stage(root, operation_id, "saving")
                 revision_id = _publish_revision(
@@ -847,10 +904,18 @@ async def _run_operation(app: FastAPI, operation_id: str) -> None:
             ).fetchone()
             if row and row["status"] in {"queued", "running"}:
                 partial = getattr(exc, "partial", None)
+                err_code = getattr(exc, "error_code", None)
+                res_json = json_dump({"error_code": err_code}) if err_code else None
                 db.execute(
-                    "UPDATE operations SET status = 'failed', stage=NULL, error = ?, partial_output = ?, updated_at = ? WHERE id = ?",
-                    (message[:600], partial[:400_000] if isinstance(partial, str) and partial.strip() else None,
-                     _now_stamp(), operation_id),
+                    "UPDATE operations SET status = 'failed', stage=NULL, error = ?, partial_output = ?, "
+                    "result_json = COALESCE(?, result_json), updated_at = ? WHERE id = ?",
+                    (
+                        message[:600],
+                        partial[:400_000] if isinstance(partial, str) and partial.strip() else None,
+                        res_json,
+                        _now_stamp(),
+                        operation_id,
+                    ),
                 )
                 if row["alternative_id"]:
                     has_revisions = db.execute(
@@ -1617,6 +1682,8 @@ async def _generate_artifact(
     assets: list[dict[str, Any]] | None = None,
     operation_id: str,
     resolved_profile: profile_store.ResolvedProfile | None = None,
+    continue_from_partial: str | None = None,
+    drop_json_schema: bool = False,
 ) -> tuple[dict[str, Any], str]:
     assets = assets or []
     allowed_asset_ids = {item["id"] for item in assets}
@@ -1743,6 +1810,14 @@ async def _generate_artifact(
         else:
             user_content += "\nExisting source:\n" + parent_html
     messages.append({"role": "user", "content": user_content})
+    partial_seed = (
+        continue_from_partial.strip()
+        if isinstance(continue_from_partial, str) and continue_from_partial.strip()
+        else None
+    )
+    if partial_seed:
+        messages.append({"role": "assistant", "content": partial_seed})
+        messages.append({"role": "user", "content": CONTINUE_PROMPT})
     _set_operation_stage(root, operation_id, "generating")
     live.start(operation_id, "generating", config.code_max_tokens)
     resolved = resolved_profile or profile_store.ResolvedProfile(config, None, None, "main", None, None)
@@ -1754,10 +1829,23 @@ async def _generate_artifact(
         project_id=project["id"],
         operation_id=operation_id,
         max_tokens=config.code_max_tokens,
-        json_schema=ARTIFACT_FORMAT,
+        json_schema=None if (partial_seed or drop_json_schema) else ARTIFACT_FORMAT,
         on_delta=live.recorder(operation_id),
+        auto_continue=2,
+        drop_json_schema=bool(partial_seed or drop_json_schema),
     )
     original_content = response["content"]
+    if partial_seed:
+        stitched = _stitch_continuation(partial_seed, original_content)
+        # Prefer raw response if the model ignored continuation and emitted a complete standalone document;
+        # otherwise use the seamlessly stitched continuation!
+        try:
+            _parse_artifact_report(original_content)
+            raw_parses = True
+        except ValueError:
+            raw_parses = False
+        if not raw_parses:
+            original_content = stitched
     repaired = False
     try:
         parsed = _parse_artifact_report(original_content)
@@ -1824,8 +1912,10 @@ async def _generate_artifact(
             project_id=project["id"],
             operation_id=operation_id,
             max_tokens=config.code_max_tokens,
-            json_schema=ARTIFACT_FORMAT,
+            json_schema=None if drop_json_schema else ARTIFACT_FORMAT,
             on_delta=live.recorder(operation_id),
+            auto_continue=2,
+            drop_json_schema=bool(drop_json_schema),
         )
         try:
             parsed = _parse_artifact_report(response["content"])
@@ -1843,6 +1933,7 @@ async def _generate_artifact(
             raise ProviderError(
                 "The prototype did not pass source validation after one repair: " + str(exc),
                 response["content"],
+                error_code="invalid_artifact",
             ) from exc
         _set_operation_stage(root, operation_id, "checking")
         checks = await browser_check(rendered)
@@ -1856,6 +1947,7 @@ async def _generate_artifact(
             "The provider response did not produce a valid standalone prototype: "
             + (evidence[0] if evidence else "unknown reason"),
             original_content,
+            error_code="invalid_artifact",
         )
 
     checks["repair_attempted"] = repaired
@@ -2201,6 +2293,7 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
     from .archive import register_routes as register_archive_routes
     from .diffing import register_routes as register_diff_routes
     from .formatter import register_routes as register_formatter_routes
+    from .model_meta import register_routes as register_model_meta_routes
     from .profiles import register_routes as register_profile_routes
     from .revisions import register_routes as register_revision_routes
     from .shares import register_routes as register_share_routes
@@ -2212,6 +2305,7 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
     register_asset_routes(app)
     register_diff_routes(app)
     register_formatter_routes(app)
+    register_model_meta_routes(app)
     register_profile_routes(app)
     register_telemetry_routes(app)
     register_snapshot_routes(app)
@@ -2278,6 +2372,26 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
             stored = {row["key"]: row["value"] for row in db.execute("SELECT key,value FROM settings")}
         env_url = stored.get("provider_url", os.environ.get("STUDIO_PROVIDER_URL", "")).strip()
         url_is_valid = bool(config.provider_url)
+        compat = (
+            model_meta.load_compat(root, config.provider_url, config.model)
+            if (url_is_valid and config.model)
+            else None
+        )
+        model_info = (
+            model_meta.cached_model_info(config.provider_url, config.model)
+            if (url_is_valid and config.model)
+            else None
+        )
+        recommendation = (
+            model_meta.recommend_model_settings(
+                config.provider_url,
+                config.model,
+                model_info=model_info,
+                compat=compat,
+            )
+            if (url_is_valid and config.model)
+            else None
+        )
         return {
             "provider_url": config.provider_url if url_is_valid else "",
             "model": config.model,
@@ -2296,6 +2410,7 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
             "key_configured": bool(config.api_key),
             "ready": resolved_main.settings.ready or config.ready,
             "presets": PROVIDER_PRESETS,
+            "model_recommendation": recommendation,
             "configuration_error": (
                 "Use a direct HTTP(S) chat-completions URL without credentials or query parameters."
                 if env_url and not url_is_valid
@@ -3203,7 +3318,18 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
                 raise HTTPException(409, "There is no saved prototype attempt to retry.")
             if previous:
                 frozen_request = json_load(previous["request_json"])
-                request_data = dict(frozen_request)
+                request_data = {
+                    k: v
+                    for k, v in frozen_request.items()
+                    if k not in {
+                        "_continue_from_partial",
+                        "_continue_from_operation_id",
+                        "_continue_mode",
+                        "_override_reasoning_effort",
+                        "_boost_max_tokens",
+                        "_drop_json_schema",
+                    }
+                }
                 request_data["_retry_of"] = previous["id"]
                 request_data["_reference"] = request_data.get(
                     "_reference", _reference_snapshot(dict(alternative))
@@ -3516,6 +3642,130 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
             row["partial_output"],
             headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
         )
+
+    @app.post("/api/operations/{operation_id}/continue", status_code=202)
+    async def continue_operation(
+        operation_id: str,
+        request: Request,
+        body: ContinueOperationInput | None = None,
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ):
+        root = request.app.state.data_dir
+        key = _validate_idempotency_key(idempotency_key)
+        opts = body or ContinueOperationInput()
+        with connect(root, immediate=True) as db:
+            source_op = db.execute(
+                "SELECT * FROM operations WHERE id=?", (operation_id,)
+            ).fetchone()
+            if not source_op:
+                raise HTTPException(404, "Operation not found.")
+            if source_op["status"] not in {"failed", "interrupted"}:
+                raise HTTPException(409, "Only failed or interrupted operations can be continued.")
+            kind = source_op["kind"]
+            if kind not in {"prototype", "refine", "directions", "skill"}:
+                raise HTTPException(409, "This operation type cannot be continued automatically.")
+            has_partial = bool(source_op["partial_output"] and str(source_op["partial_output"]).strip())
+            source_result = json_load(source_op["result_json"])
+            source_err_code = source_result.get("error_code") if isinstance(source_result, dict) else None
+            partial_is_truncation = source_err_code in {"output_limit", "timeout", "connection"}
+            if opts.mode == "continue_draft":
+                chosen_mode = "continue_draft" if (has_partial and kind in {"prototype", "refine"}) else "retry_safe"
+            elif opts.mode == "retry_safe":
+                chosen_mode = "retry_safe"
+            else:
+                chosen_mode = (
+                    "continue_draft"
+                    if (has_partial and partial_is_truncation and kind in {"prototype", "refine"})
+                    else "retry_safe"
+                )
+
+            base_req = json_load(source_op["request_json"]) or {}
+            next_req = {k: v for k, v in base_req.items() if k not in {
+                "_continue_from_partial",
+                "_continue_from_operation_id",
+                "_continue_mode",
+                "_override_reasoning_effort",
+                "_boost_max_tokens",
+                "_drop_json_schema",
+            }}
+            override_effort = opts.reasoning_effort if opts.reasoning_effort is not None else "none"
+            boost_tokens = 32000 if opts.boost_tokens else None
+            drop_schema = True if chosen_mode == "continue_draft" else (kind in {"prototype", "refine"})
+            next_req["_continue_from_operation_id"] = operation_id
+            next_req["_continue_mode"] = chosen_mode
+            next_req["_override_reasoning_effort"] = override_effort
+            if boost_tokens:
+                next_req["_boost_max_tokens"] = boost_tokens
+            if chosen_mode == "continue_draft":
+                next_req["_continue_from_partial"] = str(source_op["partial_output"])[:300_000]
+            next_req["_drop_json_schema"] = drop_schema
+
+            # Include explicit non-underscore continue fields so Idempotency-Key conflicts always 409!
+            fp_payload = {
+                **{k: v for k, v in next_req.items() if not k.startswith("_")},
+                "source_operation_id": operation_id,
+                "continue_mode": chosen_mode,
+                "override_reasoning_effort": override_effort,
+                "boost_max_tokens": boost_tokens,
+                "drop_json_schema": drop_schema,
+            }
+            fingerprint = _fingerprint(source_op["project_id"], f"continue:{kind}", fp_payload)
+
+            # Check idempotent replay BEFORE checking has_root / in-flight guards!
+            prior = db.execute(
+                "SELECT id, fingerprint, alternative_id, kind, request_json FROM operations WHERE idempotency_key=?",
+                (key,),
+            ).fetchone()
+            if prior:
+                if prior["fingerprint"] != fingerprint:
+                    raise HTTPException(409, "This Idempotency-Key was already used for a different request.")
+                prior_req = json_load(prior["request_json"]) or {}
+                return {
+                    "operation_id": prior["id"],
+                    "alternative_id": prior["alternative_id"],
+                    "kind": prior["kind"],
+                    "mode": prior_req.get("_continue_mode") or chosen_mode,
+                    "status": "existing",
+                }
+
+            alternative_id = source_op["alternative_id"]
+            if kind == "prototype" and alternative_id:
+                active = db.execute(
+                    """SELECT 1 FROM operations
+                       WHERE alternative_id=? AND kind='prototype' AND status IN ('queued','running')
+                       LIMIT 1""",
+                    (alternative_id,),
+                ).fetchone()
+                if active:
+                    raise HTTPException(409, "A prototype operation is already in progress for this direction.")
+                has_root = db.execute(
+                    "SELECT 1 FROM revisions WHERE alternative_id=? AND parent_revision_id IS NULL LIMIT 1",
+                    (alternative_id,),
+                ).fetchone()
+                if has_root:
+                    raise HTTPException(409, "This direction already has a saved prototype.")
+
+            new_op_id, duplicate = _create_operation(
+                db,
+                operation_id=str(uuid.uuid4()),
+                idempotency_key=key,
+                fingerprint=fingerprint,
+                project_id=source_op["project_id"],
+                alternative_id=alternative_id,
+                kind=kind,
+                request_data=next_req,
+            )
+            if not duplicate and kind == "prototype" and alternative_id:
+                db.execute("UPDATE alternatives SET status='generating' WHERE id=?", (alternative_id,))
+        if not duplicate:
+            _launch(request.app, new_op_id)
+        return {
+            "operation_id": new_op_id,
+            "alternative_id": alternative_id,
+            "kind": kind,
+            "mode": chosen_mode,
+            "status": "existing" if duplicate else "queued",
+        }
 
     @app.get("/api/revisions/{revision_id}")
     async def get_revision(revision_id: str, request: Request):

@@ -1,6 +1,22 @@
 # HANDOFF — read this first
 
-## Current entry — 2026-12-15, Wave 2 Creator & Intelligence Superpowers + Release Hygiene
+## Current entry — 2026-12-16, Adaptive Model Meta-Settings, Self-Healing Reasoning/Truncation Recovery & Property Tests
+
+- **Restore point:** Annotated Git tag `restore/pre-resilience-2026-12-16` (`9543fb0`, pushed to `origin`).
+- **Adaptive Model Meta-Settings (`studio/model_meta.py`, `model_compat` table in `studio/store.py`):**
+  - `GET /api/model-recommendations?provider_url=...&model=...`, `DELETE /api/model-compat`, enriched `/api/provider-models` recommendations, and `model_recommendation` inside `GET /api/settings`.
+  - Intersects live `/models` metadata (`max_output_tokens`, `context_length`, `vision`, `supported_parameters`) with lightweight model-family heuristics (`deepseek-flash`, `deepseek-reasoner`, `glm`, `kimi`, `hy`, `qwen`, `gemini`, `claude`, `gpt-5/o-series`, `local`, universal default) and SQLite-persisted self-healed compatibility overrides.
+  - Auto-applies recommended settings when picking a model in Settings or Provider Profiles, with an inline mismatch highlight + one-click `"Apply recommended"` & `"Reset learned"` bar (`studio/static/app.js`, `studio/static/telemetry.js`).
+- **Reasoning-Loop Elimination, Seamless Auto-Continue & User `"Continue"` Recovery (`studio/provider.py`, `studio/app.py`):**
+  - Decoupled reasoning abort cap (`effective_reasoning_cap`, `6k–8k` default, `12k` max — down from `32k` at `128k` output tokens) so runaway thinking recovers in ~25–40s instead of 7+ minutes.
+  - Multi-gateway reasoning disable (`reasoning.enabled=false`, `thinking={"type":"disabled"}`, `enable_thinking=false`, `reasoning_effort="none"`) with 400/422 param-strip *before* dropping `response_format`, plus learned compat persistence on fallback recovery.
+  - Seamless `auto_continue=2` stitching on `finish_reason="length"` mid-generation (with boundary overlap deduplication, restart-from-scratch detection, metered non-streaming continuation, and partial-draft preservation on timeout/drop).
+  - `POST /api/operations/{id}/continue` (`202`, `Idempotency-Key` & `Origin` enforced) with `"Continue generating ↗"` / `"Continue with Reasoning Off ↗"` / `"Retry with safe settings ↗"` recovery actions in `#operation-banner` and `#activity-panel`.
+- **Property-Based Testing (`tests/test_properties.py` with `hypothesis`) + Resilience Suite (`tests/test_resilience.py`):**
+  - Added 11 Hypothesis property tests encoding past bug classes (formatter validity & idempotence, HTML security validation, PRNG color seed filtering, visual tweaker injection guards, secret-scan leak/prose invariants, asset validator/quota invariants, URL normalization & continuation stitching) — immediately caught and fixed 2 real bugs (CSS formatter double-space non-idempotence and `"bearer guidance"` secret-scan false positive).
+  - Independent read-only validator audit caught and resolved 9 edge cases before shipping.
+
+## Earlier entry — 2026-12-15, Wave 2 Creator & Intelligence Superpowers + Release Hygiene
 
 - **Wave 2 Backend & Frontend Superpowers (6):**
   1. **Parallel "Build all 3" Directions:** Configurable `STUDIO_MAX_CONCURRENT_BUILDS` / `max_concurrent_builds` (1–4, default 3), `MAX_ACTIVE_OPERATIONS = 8`, `POST /api/projects/{id}/alternatives/batch`, and concurrent per-card build status + quick Compare CTA on the Directions screen.

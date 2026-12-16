@@ -50,6 +50,10 @@
     batchOps: new Map(),
     batchWatchers: new Map(),
     skillVerifyTimer: null,
+    recoveryOperation: null,
+    currentModelRec: null,
+    modelRecReqSerial: 0,
+    lastComboPickedModel: "",
     projectCache: new Map(),
     revisionCache: new Map(),
     inflightPrefetch: new Map(),
@@ -229,7 +233,7 @@
     if (epoch !== state.viewEpoch) return;
     state.busy = busy;
     document.body.classList.toggle("is-busy", busy);
-    document.querySelectorAll(".card-choose, #first-explore, #create-project-form button, #explore-form button, #refine-form button, #focus-bar button[type='submit'], .next-step, .history-retry").forEach((button) => {
+    document.querySelectorAll(".card-choose, #first-explore, #create-project-form button, #explore-form button, #refine-form button, #focus-bar button[type='submit'], .next-step, .history-retry, .banner-continue-btn, #activity-continue").forEach((button) => {
       button.disabled = busy;
       button.setAttribute("aria-disabled", String(busy));
     });
@@ -237,7 +241,14 @@
     $("#asset-upload-submit").disabled = busy || state.assetsUploading;
   }
 
-  function setBanner(message, error = false, loading = false, epoch = state.viewEpoch, rawUrl = null) {
+  function continueActionLabel(operation) {
+    if (!operation || !operation.can_continue) return "";
+    if (operation.continue_mode === "continue_draft") return "Continue generating ↗";
+    if (operation.error_code === "reasoning_limit") return "Continue with Reasoning Off ↗";
+    return "Retry with safe settings ↗";
+  }
+
+  function setBanner(message, error = false, loading = false, epoch = state.viewEpoch, rawUrl = null, recoveryOp = null) {
     if (epoch !== state.viewEpoch) return;
     const banner = $("#operation-banner");
     banner.replaceChildren();
@@ -256,13 +267,28 @@
     const text = document.createElement("span");
     text.textContent = message;
     banner.append(text);
-    if (rawUrl) {
-      const link = document.createElement("a");
-      link.href = rawUrl;
-      link.target = "_blank";
-      link.rel = "noopener";
-      link.textContent = "View raw output ↗";
-      banner.append(link);
+    const canRecover = Boolean(recoveryOp && recoveryOp.can_continue);
+    if (rawUrl || canRecover) {
+      const actions = document.createElement("span");
+      actions.className = "banner-actions";
+      if (rawUrl) {
+        const link = document.createElement("a");
+        link.href = rawUrl;
+        link.target = "_blank";
+        link.rel = "noopener";
+        link.textContent = "View cut-off draft ↗";
+        actions.append(link);
+      }
+      if (canRecover) {
+        const contBtn = document.createElement("button");
+        contBtn.type = "button";
+        contBtn.className = "button-primary banner-continue-btn";
+        contBtn.textContent = continueActionLabel(recoveryOp);
+        contBtn.disabled = state.busy;
+        contBtn.addEventListener("click", () => continueOperation(recoveryOp));
+        actions.append(contBtn);
+      }
+      banner.append(actions);
     }
   }
 
@@ -306,6 +332,9 @@
     if (!next) {
       stopActivityTimer();
       state.activity = null;
+      state.recoveryOperation = null;
+      const recWrap = $("#activity-recovery");
+      if (recWrap) recWrap.hidden = true;
       panel.hidden = true;
       document.body.classList.remove("has-activity");
       syncDocumentTitle();
@@ -345,6 +374,29 @@
       cancelBtn.hidden = !cancellable;
       cancelBtn.disabled = false;
       state.activeOperationId = cancellable ? activity.operationId : null;
+    }
+    const recoveryWrap = $("#activity-recovery");
+    const continueBtn = $("#activity-continue");
+    const partialLink = $("#activity-partial-link");
+    const terminalFailure = ["failed", "interrupted"].includes(activity.status);
+    const recOp = terminalFailure && activity.recoveryOp && activity.recoveryOp.can_continue
+      ? activity.recoveryOp
+      : null;
+    state.recoveryOperation = recOp;
+    const partialUrl = terminalFailure
+      ? (activity.partialUrl || (recOp && recOp.has_partial ? "/api/operations/" + encodeURIComponent(recOp.id) + "/partial" : null))
+      : null;
+    if (recoveryWrap && continueBtn) {
+      continueBtn.hidden = !recOp;
+      if (recOp) {
+        continueBtn.textContent = continueActionLabel(recOp);
+        continueBtn.disabled = state.busy;
+      }
+      if (partialLink) {
+        partialLink.hidden = !partialUrl;
+        if (partialUrl) partialLink.href = partialUrl;
+      }
+      recoveryWrap.hidden = !recOp && !partialUrl;
     }
     refreshActivityElapsed(activity);
 
@@ -427,6 +479,8 @@
       detail,
       createdAt: operation.created_at || null,
       updatedAt: operation.updated_at || null,
+      recoveryOp: operation.can_continue ? operation : null,
+      partialUrl: operation.has_partial ? "/api/operations/" + encodeURIComponent(operation.id) + "/partial" : null,
     }, epoch);
     if (epoch === state.viewEpoch) updateBuildView(operation);
   }
@@ -1028,6 +1082,17 @@
           pill.className = "card-batch-badge" + (batchEntry.status === "running" ? " is-running" : "");
           pill.textContent = batchStageLabel(batchEntry);
           footer.append(pill);
+        } else if (batchEntry.canContinue && batchEntry.fullOp) {
+          const recBtn = document.createElement("button");
+          recBtn.type = "button";
+          recBtn.className = "card-batch-badge is-failed";
+          recBtn.textContent = continueActionLabel(batchEntry.fullOp);
+          if (batchEntry.error) recBtn.title = batchEntry.error;
+          recBtn.addEventListener("click", (event) => {
+            event.stopPropagation();
+            continueOperation(batchEntry.fullOp);
+          });
+          footer.append(recBtn);
         } else {
           const failPill = document.createElement("span");
           failPill.className = "card-batch-badge is-failed";
@@ -1420,8 +1485,8 @@
       } else {
         const pending = saved && saved.projectId === projectId
           ? saved
-          : operations.find((item) => ["queued", "running"].includes(item.status))
-            || (operations[0] && operations[0].status === "interrupted" ? operations[0] : null);
+          : operations.find((item) => ["queued", "running"].includes(item.status));
+        const latestOp = operations[0] || null;
         if (pending) {
           watchOperation({
             id: pending.id,
@@ -1431,6 +1496,11 @@
             projectId,
             epoch,
           });
+        } else if (
+          latestOp &&
+          (latestOp.status === "interrupted" || (latestOp.status === "failed" && latestOp.can_continue))
+        ) {
+          presentFailedOperation(latestOp, projectId, epoch);
         } else {
           setActivity(null, epoch);
           setBanner("", false, false, epoch);
@@ -1971,15 +2041,25 @@
           epoch
         );
       } else if (failed > 0) {
-        const firstErr = entries.find((e) => e.error);
-        setBanner((firstErr && firstErr.error) || "Parallel builds stopped before saving.", true, false, epoch);
+        const firstErr = entries.find((e) => e.error) || entries.find((e) => ["failed", "interrupted"].includes(e.status));
+        const recOp = (entries.find((e) => e.canContinue && e.fullOp) || {}).fullOp || null;
+        setBanner(
+          (firstErr && firstErr.error) || "Parallel builds stopped before saving.",
+          true,
+          false,
+          epoch,
+          recOp && recOp.has_partial ? "/api/operations/" + encodeURIComponent(recOp.id) + "/partial" : null,
+          recOp
+        );
       }
+      const firstRecOp = (entries.find((e) => e.canContinue && e.fullOp) || {}).fullOp || null;
       setActivity({
         key: "batch:" + projectId,
         status: ready > 0 ? "ready" : "failed",
         title: ready > 0 ? `${ready} of ${total} directions ready` : "Parallel build failed",
         detail: ready >= 2 ? "Compare built directions side-by-side or inspect each version." : (failed ? `${failed} build(s) failed.` : "Saved in exploration history."),
         updatedAt: new Date().toISOString(),
+        recoveryOp: ready === 0 ? firstRecOp : null,
       }, epoch);
     }
   }
@@ -2020,6 +2100,8 @@
               stage: op.stage || null,
               revisionId: (op.result && op.result.revision_id) || prev.revisionId || null,
               error: op.error || null,
+              canContinue: Boolean(op.can_continue),
+              fullOp: op,
             };
             const changed = prev.status !== nextEntry.status || prev.stage !== nextEntry.stage;
             state.batchOps.set(dirId, nextEntry);
@@ -2082,6 +2164,97 @@
     state.directionsStream = null;
   }
 
+  async function presentFailedOperation(opSummary, projectId, epoch) {
+    let op = opSummary;
+    if (op && op.id && (op.has_partial === undefined || (!op.error && op.status === "failed"))) {
+      try {
+        op = await api("/api/operations/" + encodeURIComponent(op.id));
+      } catch {
+        op = opSummary;
+      }
+    }
+    if (epoch !== state.viewEpoch || projectId !== state.projectId || !op) return;
+    setOperationActivity(op, projectId, epoch);
+    const defaultMsg = op.status === "interrupted"
+      ? "This operation stopped when the studio restarted."
+      : "This operation stopped before a result was saved.";
+    setBanner(
+      op.error || defaultMsg,
+      true,
+      false,
+      epoch,
+      op.has_partial ? "/api/operations/" + encodeURIComponent(op.id) + "/partial" : null,
+      op.can_continue ? op : null,
+    );
+  }
+
+  async function continueOperation(failedOp) {
+    if (!failedOp || !failedOp.id || state.busy) return;
+    if (state.assetsUploading) {
+      showToast("Wait for the asset upload to finish before continuing.");
+      return;
+    }
+    const projectId = state.projectId;
+    const epoch = state.viewEpoch;
+    if (!projectId) return;
+    const slot = projectId + ":continue:" + failedOp.id;
+    const key = idempotencyKey(slot);
+    const isDraftResume = failedOp.continue_mode === "continue_draft";
+    setActivity({
+      key: "continue-submit:" + projectId + ":" + failedOp.id,
+      status: "submitting",
+      title: isDraftResume ? "Resuming cut-off generation" : "Retrying with safe settings",
+      detail: isDraftResume
+        ? "Continuing HTML output seamlessly from the saved draft."
+        : "Applying safe token budget and reasoning settings.",
+    }, epoch);
+    setBusy(true, epoch);
+    setBanner(
+      isDraftResume ? "Resuming generation from the saved partial draft…" : "Retrying operation with safe model settings…",
+      false,
+      true,
+      epoch,
+    );
+    try {
+      const payload = await api("/api/operations/" + encodeURIComponent(failedOp.id) + "/continue", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Idempotency-Key": key },
+        body: JSON.stringify({ mode: "auto", boost_tokens: true }),
+      });
+      const nextOp = {
+        id: payload.operation_id,
+        kind: payload.kind || failedOp.kind || "prototype",
+        alternativeId: payload.alternative_id || failedOp.alternative_id || null,
+        projectId,
+        slot,
+        epoch,
+      };
+      sessionStorage.setItem(operationStorageKey(projectId), JSON.stringify(nextOp));
+      await watchOperation(nextOp);
+    } catch (error) {
+      setBusy(false, epoch);
+      const handledBudget = state.telemetry && state.telemetry.handleBudgetError(error);
+      setActivity({
+        key: "continue-failed:" + projectId + ":" + failedOp.id,
+        status: "failed",
+        title: "Could not continue operation",
+        detail: error.message,
+        recoveryOp: failedOp,
+      }, epoch);
+      setBanner(
+        error.message,
+        true,
+        false,
+        epoch,
+        failedOp.has_partial ? "/api/operations/" + encodeURIComponent(failedOp.id) + "/partial" : null,
+        failedOp,
+      );
+      if (!handledBudget && epoch === state.viewEpoch && projectId === state.projectId) {
+        showToast(error.message);
+      }
+    }
+  }
+
   async function watchOperation(operationInfo) {
     const { id: operationId, kind, slot, projectId, epoch } = operationInfo;
     const existing = state.watchers.get(operationId);
@@ -2138,6 +2311,7 @@
             setBanner(
               operation.error || "This operation stopped before a result was saved.", true, false, epoch,
               operation.has_partial ? "/api/operations/" + encodeURIComponent(operationId) + "/partial" : null,
+              operation.can_continue ? operation : null,
             );
             await reloadProjectAfterOperation(projectId, epoch);
             return operation;
@@ -2377,6 +2551,11 @@
     const preset = presetById($("#provider-preset").value);
     const suggested = preset ? preset.models : [];
     const byId = new Map(state.providerModels.map((model) => [model.id, model]));
+    const recNote = (meta) => {
+      if (!meta || !meta.recommendation) return "";
+      if (typeof meta.recommendation === "string") return meta.recommendation;
+      return meta.recommendation.summary || "";
+    };
     const rest = state.providerModels
       .filter((model) => !suggested.includes(model.id))
       .map((model) => ({
@@ -2384,19 +2563,26 @@
         label: model.name || model.id,
         group: model.id.includes("/") ? model.id.split("/")[0] : "Models",
         vision: Boolean(model.vision),
+        recHint: recNote(model),
       }))
       .sort((a, b) => a.group.localeCompare(b.group) || a.label.localeCompare(b.label));
     state.modelItems = [
       ...suggested.map((id) => {
         const meta = byId.get(id);
-        return { value: id, label: (meta && meta.name) || id, group: "Suggested", vision: Boolean(meta && meta.vision) };
+        return {
+          value: id,
+          label: (meta && meta.name) || id,
+          group: "Suggested",
+          vision: Boolean(meta && meta.vision),
+          recHint: recNote(meta),
+        };
       }),
       ...rest,
     ];
     state.combos.forEach((combo) => combo.refresh());
   }
 
-  function setupCombo(input) {
+  function setupCombo(input, opts = {}) {
     const box = input.closest(".combo");
     const list = box.querySelector(".combo-list");
     const LIMIT = 200;
@@ -2439,9 +2625,9 @@
           name.append(badge);
         }
         option.append(name);
-        if (item.label !== item.value) {
+        if (item.label !== item.value || item.recHint) {
           const id = document.createElement("small");
-          id.textContent = item.value;
+          id.textContent = [item.label !== item.value ? item.value : "", item.recHint || ""].filter(Boolean).join(" · ");
           option.append(id);
         }
         rows.push(option);
@@ -2504,6 +2690,9 @@
       if (!item) return;
       input.value = item.value;
       close();
+      if (opts && typeof opts.onExplicitPick === "function") {
+        opts.onExplicitPick(item);
+      }
       input.dispatchEvent(new Event("change", { bubbles: true }));
     }
 
@@ -2598,6 +2787,7 @@
     }
     state.providerModels = result.models || [];
     fillModelList();
+    if (state.providerModels.length) refreshModelRecommendation({ autoApply: false });
     hint.textContent = state.providerModels.length
       ? state.providerModels.length + " models from this provider. Type to search."
       : result.error || result.detail || "The provider's model list is unavailable. Type a model ID.";
@@ -2626,15 +2816,173 @@
     }
   }
 
+  function formatModelRecSummary(model, rec, applied = false) {
+    if (!rec || !model) return "";
+    const shortModel = String(model).split("/").pop() || model;
+    const tok = Number(rec.code_max_tokens) || 0;
+    const tokStr = tok >= 1000 ? Math.round(tok / 1000) + "k tokens" : tok > 0 ? tok + " tokens" : "";
+    const r = rec.reasoning_effort ?? "";
+    const rStr = r === "none"
+      ? "Reasoning Off"
+      : r
+        ? "Reasoning " + r.charAt(0).toUpperCase() + r.slice(1)
+        : "Reasoning Default";
+    const tSec = Number(rec.request_timeout) || 0;
+    const tStr = tSec > 0 ? tSec + "s timeout" : "";
+    const visStr = rec.vision_supported ? "Vision On" : "";
+    const parts = [tokStr, rStr, tStr, visStr].filter(Boolean).join(" · ");
+    const lead = applied
+      ? `Loaded recommended settings for ${shortModel}`
+      : `Recommended for ${shortModel}`;
+    return parts ? `${lead}: ${parts}` : (rec.summary || lead);
+  }
+
+  function syncModelRecButtonState() {
+    const bar = $("#settings-model-rec");
+    const applyBtn = $("#settings-apply-rec");
+    const textEl = $("#settings-model-rec-text");
+    const cur = state.currentModelRec;
+    if (!bar || !applyBtn || !cur || !cur.rec) return;
+    const rec = cur.rec;
+    const curTokens = Number.parseInt($("#code-max-tokens").value, 10) || 0;
+    const curReasoning = $("#reasoning-effort").value || "";
+    const curTimeout = Number.parseInt($("#request-timeout").value, 10) || 0;
+    const curVision = $("#vision-supported").checked;
+
+    const recTokens = Number(rec.code_max_tokens) || 0;
+    const recReasoning = rec.reasoning_effort != null ? String(rec.reasoning_effort) : "";
+    const recTimeout = Number(rec.request_timeout) || 0;
+    const recVision = Boolean(rec.vision_supported);
+
+    const coreMismatch = (recTokens > 0 && curTokens !== recTokens) || (curReasoning !== recReasoning);
+    const anyMismatch = coreMismatch || (recTimeout > 0 && curTimeout !== recTimeout) || (curVision !== recVision);
+
+    bar.classList.toggle("is-mismatch", coreMismatch);
+    applyBtn.classList.toggle("is-recommended-highlight", coreMismatch);
+    if (!anyMismatch) {
+      applyBtn.disabled = true;
+      applyBtn.textContent = "✓ Using recommended";
+    } else {
+      applyBtn.disabled = false;
+      applyBtn.textContent = "Apply recommended";
+      if (cur.appliedNote && textEl) {
+        cur.appliedNote = false;
+        textEl.textContent = formatModelRecSummary(cur.model, rec, false);
+      }
+    }
+  }
+
+  function renderModelRecBar(rec, modelName = selectedModel(), appliedNote = false) {
+    const bar = $("#settings-model-rec");
+    const textEl = $("#settings-model-rec-text");
+    const badgeEl = $("#settings-model-rec-learned");
+    const applyBtn = $("#settings-apply-rec");
+    const resetBtn = $("#settings-reset-compat");
+    if (!bar || !textEl || !applyBtn) return;
+    if (!rec || !modelName) {
+      state.currentModelRec = null;
+      bar.hidden = true;
+      bar.classList.remove("is-mismatch");
+      return;
+    }
+    state.currentModelRec = { rec, model: modelName, appliedNote };
+    bar.hidden = false;
+    textEl.textContent = formatModelRecSummary(modelName, rec, appliedNote);
+    textEl.title = [rec.summary, rec.learned_reason].filter(Boolean).join(" — ");
+    if (badgeEl) {
+      badgeEl.hidden = !rec.learned;
+      badgeEl.title = rec.learned_reason || "Learned runtime compatibility override";
+    }
+    if (resetBtn) {
+      resetBtn.hidden = !rec.learned;
+    }
+    syncModelRecButtonState();
+  }
+
+  function applyModelRecToForm(rec, modelName = selectedModel(), announce = true) {
+    if (!rec) return;
+    if (Number(rec.code_max_tokens) > 0) {
+      $("#code-max-tokens").value = Number(rec.code_max_tokens);
+      syncTokenPresets();
+    }
+    if (rec.reasoning_effort !== undefined && rec.reasoning_effort !== null) {
+      $("#reasoning-effort").value = String(rec.reasoning_effort);
+    }
+    if (Number(rec.request_timeout) > 0) {
+      $("#request-timeout").value = Number(rec.request_timeout);
+    }
+    if (typeof rec.vision_supported === "boolean") {
+      $("#vision-supported").checked = rec.vision_supported;
+    }
+    syncMultiplierNotice();
+    renderModelRecBar(rec, modelName, announce);
+  }
+
+  async function refreshModelRecommendation({ autoApply = false, useSavedSnapshot = false } = {}) {
+    const url = $("#provider-url").value.trim();
+    const model = selectedModel();
+    if (!model) {
+      renderModelRecBar(null, "");
+      return null;
+    }
+    if (
+      useSavedSnapshot &&
+      !autoApply &&
+      state.settings &&
+      state.settings.model_recommendation &&
+      (state.settings.provider_url || "") === url &&
+      (state.settings.model || "") === model
+    ) {
+      renderModelRecBar(state.settings.model_recommendation, model, false);
+      return state.settings.model_recommendation;
+    }
+    const serial = ++state.modelRecReqSerial;
+    try {
+      const params = new URLSearchParams({ provider_url: url, model });
+      const rec = await api("/api/model-recommendations?" + params.toString());
+      if (serial !== state.modelRecReqSerial) return null;
+      if (selectedModel() !== model || $("#provider-url").value.trim() !== url) return null;
+      if (autoApply) {
+        applyModelRecToForm(rec, model, true);
+      } else {
+        renderModelRecBar(rec, model, false);
+      }
+      return rec;
+    } catch {
+      if (serial === state.modelRecReqSerial) renderModelRecBar(null, "");
+      return null;
+    }
+  }
+
+  async function resetLearnedModelCompat() {
+    const url = $("#provider-url").value.trim();
+    const model = selectedModel();
+    if (!model) return;
+    const btn = $("#settings-reset-compat");
+    if (btn) btn.disabled = true;
+    try {
+      const params = new URLSearchParams({ provider_url: url, model });
+      await api("/api/model-compat?" + params.toString(), { method: "DELETE" });
+      showToast("Cleared learned compatibility overrides for " + (model.split("/").pop() || model) + ".");
+      await refreshModelRecommendation({ autoApply: false });
+    } catch (error) {
+      showToast(error.message);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
   function selectPreset() {
     state.selectedProfileSnapshot = null;
     const preset = presetById($("#provider-preset").value);
+    const prevModel = selectedModel();
     if (preset && preset.url) $("#provider-url").value = preset.url;
-    if (preset && preset.models.length && !preset.models.includes(selectedModel())) {
+    if (preset && preset.models.length && !preset.models.includes(prevModel)) {
       $("#provider-model").value = preset.models[0];
     }
     $("#settings-test-result").hidden = true;
     loadProviderModels(false);
+    refreshModelRecommendation({ autoApply: selectedModel() !== prevModel });
   }
 
   function fillSettingsForm() {
@@ -2685,6 +3033,7 @@
     $("#provider-url-hint").hidden = true;
     $("#clear-key-button").disabled = !state.settings.key_configured;
     state.clearKeyNext = false;
+    refreshModelRecommendation({ autoApply: false, useSavedSnapshot: true });
   }
 
   async function openSettings() {
@@ -2707,6 +3056,7 @@
       if (dialog.open && $("#provider-url").value === beforeUrl && $("#provider-model").value === beforeModel) {
         $("#key-state").textContent = state.settings.key_configured ? "Saved on this machine" : "Not configured";
         $("#clear-key-button").disabled = !state.settings.key_configured;
+        refreshModelRecommendation({ autoApply: false, useSavedSnapshot: true });
       }
       return;
     }
@@ -2951,7 +3301,10 @@
     $("#open-settings").addEventListener("click", openSettings);
     $("#settings-form").addEventListener("submit", saveSettings);
     $("#provider-preset").addEventListener("change", selectPreset);
-    $("#provider-url").addEventListener("change", () => loadProviderModels(false));
+    $("#provider-url").addEventListener("change", () => {
+      loadProviderModels(false);
+      refreshModelRecommendation({ autoApply: false });
+    });
     $("#provider-key").addEventListener("change", () => {
       if ($("#provider-url").value.trim() && $("#provider-key").value.trim() && !state.providerModels.length) {
         loadProviderModels(true);
@@ -2971,11 +3324,47 @@
       button.addEventListener("click", () => {
         $("#code-max-tokens").value = button.dataset.tokens;
         syncTokenPresets();
+        syncModelRecButtonState();
       });
     });
-    $("#code-max-tokens").addEventListener("input", syncTokenPresets);
+    $("#code-max-tokens").addEventListener("input", () => {
+      syncTokenPresets();
+      syncModelRecButtonState();
+    });
+    $("#request-timeout").addEventListener("input", syncModelRecButtonState);
+    $("#reasoning-effort").addEventListener("change", syncModelRecButtonState);
+    $("#vision-supported").addEventListener("change", syncModelRecButtonState);
+    $("#settings-apply-rec").addEventListener("click", () => {
+      if (state.currentModelRec && state.currentModelRec.rec) {
+        applyModelRecToForm(state.currentModelRec.rec, state.currentModelRec.model, true);
+      }
+    });
+    $("#settings-reset-compat").addEventListener("click", resetLearnedModelCompat);
+    $("#activity-continue").addEventListener("click", () => {
+      if (state.recoveryOperation) continueOperation(state.recoveryOperation);
+    });
     $("#test-settings-button").addEventListener("click", testSettingsConnection);
-    state.combos = [setupCombo($("#provider-model")), setupCombo($("#review-model"))];
+    state.combos = [
+      setupCombo($("#provider-model"), {
+        onExplicitPick: (item) => {
+          state.lastComboPickedModel = item.value;
+          refreshModelRecommendation({ autoApply: true });
+        },
+      }),
+      setupCombo($("#review-model")),
+    ];
+    $("#provider-model").addEventListener("change", () => {
+      const m = selectedModel();
+      if (state.lastComboPickedModel && state.lastComboPickedModel === m) {
+        state.lastComboPickedModel = "";
+        return;
+      }
+      state.lastComboPickedModel = "";
+      refreshModelRecommendation({ autoApply: false });
+    });
+    $("#provider-model").addEventListener("input", () => {
+      if (!selectedModel()) renderModelRecBar(null, "");
+    });
     $("#settings-dialog").addEventListener("cancel", (event) => {
       if (state.combos.some((combo) => combo.isOpen())) {
         event.preventDefault();
@@ -5418,6 +5807,16 @@ const VERDICTS = { ship: "Ready to ship", improve: "Worth improving", broken: "B
             $("#key-state").textContent = prof.has_api_key ? "Saved on profile" : "No key on profile";
             $("#settings-test-result").hidden = true;
             loadProviderModels(false);
+            refreshModelRecommendation({ autoApply: false });
+          },
+          applyRecommendedForProfileModel: async (providerUrl, modelId) => {
+            const url = (providerUrl || $("#provider-url").value || "").trim();
+            const model = (modelId || selectedModel() || "").trim();
+            if (!model) return null;
+            const params = new URLSearchParams({ provider_url: url, model });
+            const rec = await api("/api/model-recommendations?" + params.toString());
+            applyModelRecToForm(rec, model, true);
+            return rec;
           },
         },
       });

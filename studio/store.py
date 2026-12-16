@@ -282,6 +282,18 @@ def init_db(root: Path) -> None:
             );
             CREATE INDEX IF NOT EXISTS share_revision_created
                 ON revision_shares(revision_id, created_at DESC);
+            CREATE TABLE IF NOT EXISTS model_compat (
+                provider_url TEXT NOT NULL,
+                model TEXT NOT NULL,
+                drop_json_schema INTEGER NOT NULL DEFAULT 0,
+                reasoning_effort_override TEXT NOT NULL DEFAULT '',
+                reasoning_wire_style TEXT NOT NULL DEFAULT '',
+                max_tokens_cap INTEGER,
+                reasoning_cap_tokens INTEGER,
+                last_reason TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (provider_url, model)
+            );
             """
         )
         operation_columns = {

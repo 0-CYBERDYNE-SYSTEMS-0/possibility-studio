@@ -93,6 +93,8 @@ def _format_css(css: str, base_indent: int) -> str:
             i += 1
             continue
         if paren_depth == 0 and ch == "{":
+            while buf and buf[-1] == " ":
+                buf.pop()
             buf.append(" {")
             flush_line()
             level += 1

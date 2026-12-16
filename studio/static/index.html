@@ -417,6 +417,16 @@
           <ul class="combo-list" id="provider-model-options" role="listbox" aria-label="Models" hidden></ul>
         </div>
         <p class="field-hint" id="provider-model-hint" aria-live="polite"></p>
+        <div class="model-rec-bar" id="settings-model-rec" hidden>
+          <div class="model-rec-copy">
+            <span class="model-rec-text" id="settings-model-rec-text"></span>
+            <span class="model-rec-badge" id="settings-model-rec-learned" hidden>Self-healed</span>
+          </div>
+          <div class="model-rec-actions">
+            <button type="button" class="compare-mini-btn" id="settings-apply-rec">Apply recommended</button>
+            <button type="button" class="button-text model-rec-reset" id="settings-reset-compat" hidden>Reset learned</button>
+          </div>
+        </div>
         <label class="checkbox-line"><input id="vision-supported" type="checkbox"><span><b>This model accepts image input</b><small>Selected explicitly by you; enables reference images, edit screenshots, and visual reviews.</small></span></label>
 
         <h3 class="settings-group">Limits &amp; reasoning</h3>
@@ -689,6 +699,10 @@
       </div>
       <p class="activity-detail" id="activity-detail" hidden></p>
       <span class="activity-elapsed" id="activity-elapsed" hidden></span>
+      <div class="activity-recovery" id="activity-recovery" hidden>
+        <button type="button" class="button-primary activity-continue-btn" id="activity-continue"></button>
+        <a class="activity-partial-link" id="activity-partial-link" href="#" target="_blank" rel="noopener" hidden>View cut-off draft ↗</a>
+      </div>
       <ol class="build-steps" id="build-steps" aria-label="Build steps" hidden></ol>
       <div class="build-meter" id="build-meter" hidden>
         <div class="build-bar" role="progressbar" id="build-bar" aria-label="Output token budget used" aria-valuemin="0" aria-valuemax="100"><span id="build-bar-fill"></span></div>

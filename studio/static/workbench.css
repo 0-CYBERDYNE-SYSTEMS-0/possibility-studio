@@ -834,6 +834,58 @@ body[data-view="shape"] .compare-panel {
   border-color: var(--orange); background: var(--tint); color: var(--orange-dark);
 }
 
+/* ---------- Resilience: Operation Continue Recovery & Model Meta Recommendations ---------- */
+.operation-banner { flex-wrap: wrap; }
+.banner-actions {
+  display: inline-flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-left: auto;
+}
+.operation-banner .banner-actions a { margin-left: 0; }
+.banner-continue-btn,
+.activity-continue-btn {
+  min-height: 28px !important; padding: 0 11px !important; gap: 6px !important;
+  font-size: 9.5px !important; font-weight: 700 !important; white-space: nowrap;
+}
+.activity-recovery {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 6px;
+}
+.activity-partial-link {
+  color: var(--orange-dark); font-size: 10px; font-weight: 600;
+  text-decoration: underline; text-underline-offset: 3px; white-space: nowrap;
+}
+
+.model-rec-bar {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  gap: 8px 12px; margin-top: 8px; padding: 8px 11px;
+  border: 1px solid var(--line); border-left: 2px solid var(--orange);
+  background: color-mix(in srgb, var(--paper) 45%, var(--paper-bright));
+}
+.model-rec-bar.is-mismatch {
+  border-color: var(--orange); background: var(--tint);
+}
+.model-rec-copy {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; flex: 1 1 220px;
+}
+.model-rec-text {
+  color: var(--ink); font: 600 10.5px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
+  overflow-wrap: anywhere;
+}
+.model-rec-badge {
+  display: inline-flex; align-items: center; padding: 1px 6px;
+  border: 1px solid var(--orange); background: var(--paper-bright);
+  color: var(--orange-dark); font: 700 8.5px/1.3 var(--sans);
+  letter-spacing: .08em; text-transform: uppercase; white-space: nowrap;
+}
+.model-rec-actions {
+  display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px;
+}
+#settings-apply-rec.is-recommended-highlight {
+  border-color: var(--orange-dark); background: var(--orange-dark); color: var(--paper-bright);
+}
+#settings-apply-rec.is-recommended-highlight:hover {
+  border-color: var(--ink); background: var(--ink);
+}
+.model-rec-reset { padding: 2px 0 !important; font-size: 9.5px !important; }
+
 /* ---------- Responsive Breakpoints & Reduced Motion ---------- */
 @media (max-width: 960px) {
   .remix-grid { grid-template-columns: 1fr; }
