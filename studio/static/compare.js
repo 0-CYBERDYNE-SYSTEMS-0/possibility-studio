@@ -30,6 +30,7 @@
     let onionPct = 50;
     let diffBlend = false;
     let syncScroll = true;
+    let formatDiff = false;
     let mounted = false;
     let diffCacheKey = "";
     let diffToken = 0;
@@ -50,6 +51,8 @@
     let tagCornerB = null;
     let onionWrap = null;
     let vpGroup = null;
+    let prettyBtn = null;
+    let syncBtn = null;
 
     const resizeObs = window.ResizeObserver
       ? new ResizeObserver(() => fitSplitFrames())
@@ -174,7 +177,19 @@
         vpGroup.append(b);
       }
 
-      const syncBtn = el("button", "compare-mini-btn", "Sync scroll");
+      prettyBtn = el("button", "compare-mini-btn", "✨ Pretty-format");
+      prettyBtn.type = "button";
+      prettyBtn.hidden = true;
+      prettyBtn.title = "Format minified or dense HTML before diffing";
+      prettyBtn.setAttribute("aria-pressed", String(formatDiff));
+      prettyBtn.addEventListener("click", () => {
+        formatDiff = !formatDiff;
+        prettyBtn.setAttribute("aria-pressed", String(formatDiff));
+        diffCacheKey = "";
+        loadDiff();
+      });
+
+      syncBtn = el("button", "compare-mini-btn", "Sync scroll");
       syncBtn.type = "button";
       syncBtn.setAttribute("aria-pressed", String(syncScroll));
       syncBtn.addEventListener("click", () => {
@@ -199,7 +214,7 @@
         modeGroup.append(btn);
       }
 
-      toolbar.append(sideA, swapBtn, sideB, spacer, onionWrap, vpGroup, syncBtn, modeGroup);
+      toolbar.append(sideA, swapBtn, sideB, spacer, onionWrap, vpGroup, prettyBtn, syncBtn, modeGroup);
 
       stageEl = el("div", "compare-stage");
       stageEl.dataset.mode = mode;
@@ -330,6 +345,8 @@
       diffWrap.hidden = !isDiff;
       onionWrap.hidden = mode !== "onion";
       vpGroup.hidden = mode !== "split";
+      if (prettyBtn) prettyBtn.hidden = !isDiff;
+      if (syncBtn) syncBtn.hidden = isDiff;
       fitSplitFrames();
       refreshContent();
     }
@@ -384,13 +401,20 @@
 
     async function loadDiff() {
       if (!leftId || !rightId || !diffWrap) return;
-      const key = leftId + "::" + rightId;
+      const key = leftId + "::" + rightId + "::" + (formatDiff ? "1" : "0");
       if (diffCacheKey === key && diffWrap.children.length > 0) return;
       const token = ++diffToken;
-      diffWrap.replaceChildren(el("p", "field-hint", "Computing structural, token, and source diff…"));
+      diffWrap.replaceChildren(
+        el("p", "field-hint", formatDiff ? "Pretty-formatting HTML and computing diff…" : "Computing structural, token, and source diff…")
+      );
       try {
         const data = await hooks.api(
-          "/api/revisions/" + encodeURIComponent(rightId) + "/diff?against=" + encodeURIComponent(leftId) + "&context=3"
+          "/api/revisions/" +
+            encodeURIComponent(rightId) +
+            "/diff?against=" +
+            encodeURIComponent(leftId) +
+            "&context=3" +
+            (formatDiff ? "&format=1" : "")
         );
         if (token !== diffToken) return;
         diffCacheKey = key;
@@ -401,12 +425,24 @@
       }
     }
 
+    function hasMinifiedHunkLines(data) {
+      for (const hunk of data.hunks || []) {
+        for (const line of hunk.lines || []) {
+          if (String(line.text || "").length > 280) return true;
+        }
+      }
+      return false;
+    }
+
     function renderDiff(data) {
       diffWrap.replaceChildren();
       hunkIndex = -1;
 
       const strip = el("div", "compare-delta-strip");
       const stats = data.stats || {};
+      if (formatDiff) {
+        strip.append(el("span", "delta-pill", "✨ Pretty-formatted"));
+      }
       strip.append(el("span", "delta-pill", formatBytes(stats.bytes_before) + " → " + formatBytes(stats.bytes_after)));
       if (stats.added_lines != null) strip.append(el("span", "delta-pill is-add", "+" + stats.added_lines + " lines"));
       if (stats.removed_lines != null) strip.append(el("span", "delta-pill is-rem", "−" + stats.removed_lines + " lines"));
@@ -437,6 +473,23 @@
         strip.append(spacer, prevH, nextH);
       }
       diffWrap.append(strip);
+
+      if (!formatDiff && hasMinifiedHunkLines(data)) {
+        const cue = el("div", "compare-minify-cue");
+        cue.append(
+          el("span", "", "Minified or single-line HTML detected — pretty-format both versions for a readable structural diff.")
+        );
+        const cueBtn = el("button", "compare-mini-btn", "✨ Pretty-format");
+        cueBtn.type = "button";
+        cueBtn.addEventListener("click", () => {
+          formatDiff = true;
+          if (prettyBtn) prettyBtn.setAttribute("aria-pressed", "true");
+          diffCacheKey = "";
+          loadDiff();
+        });
+        cue.append(cueBtn);
+        diffWrap.append(cue);
+      }
 
       const isColorVal = (val) => Boolean(val) && /^#|^rgb|^hsl|^oklch/i.test(String(val).split("|")[0].trim());
       const colorTokens = (data.tokens || []).filter(

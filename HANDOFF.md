@@ -1,6 +1,17 @@
 # HANDOFF — read this first
 
-## Current entry — 2026-12-06, 10x Studio Upgrade (Compare, Spatial Lineage & Fork/Remix, Live Code Studio, Matrix Wall & Showcase, Profiles/Telemetry/Budgets, Asset Studio, Deep-Link Router & Portable `.studio.zip` Archives)
+## Current entry — 2026-12-15, Wave 2 Creator & Intelligence Superpowers + Release Hygiene
+
+- **Wave 2 Backend & Frontend Superpowers (6):**
+  1. **Parallel "Build all 3" Directions:** Configurable `STUDIO_MAX_CONCURRENT_BUILDS` / `max_concurrent_builds` (1–4, default 3), `MAX_ACTIVE_OPERATIONS = 8`, `POST /api/projects/{id}/alternatives/batch`, and concurrent per-card build status + quick Compare CTA on the Directions screen.
+  2. **Visual Direct Manipulation (`$0` LLM):** `studio/tweaks.py` (`POST /api/revisions/{id}/tweak`), extended `PREVIEW_INSPECTOR` (`computed` style payload + `possibility-studio-tweak-preview`/`reset`), and `studio/static/tweaker.js` for 60fps live editing of copy, font size, spacing, border radius, colors, and opacity committing immutable `$0` child revisions.
+  3. **Safe Audio, Font & JSON Assets:** Expanded `studio/assets.py` with container-validated `audio/mpeg` (`.mp3`), `audio/ogg` (`.ogg`), `font/woff2` (`.woff2`), and `application/json` (`.json`, ≤ 5 MB) plus inert `STUDIO_DATA["<id>"]` runtime embedding and rich Asset Studio audio player / `FontFace` specimen / JSON previews (`studio/static/assets.js`).
+  4. **Automated Skill Verification Loop (resolves A12):** `studio/skill_verify.py` (`POST /api/skills/{id}/verify`, `GET /api/skills/{id}/verifications`, `GET /api/skill-verifications/{id}/preview`) + `#skill-verify-section` inside `#skill-dialog` running exported `SKILL.md` recipes against fresh contrasting briefs with HTML validation, browser checks, and sandboxed live previews under `PREVIEW_CSP`.
+  5. **One-Click Shareable URL:** `studio/shares.py` (`GET/POST /api/revisions/{id}/shares`, `DELETE /api/shares/{id}`, `GET /share/{token}`) + `studio/static/share.js` supporting instant Local/Tailnet share links (with `PREVIEW_CSP` + revocation) and optional 3-step `here.now` publishing gated by a mandatory secret scan.
+  6. **Minified HTML Pretty-Formatter:** Zero-dependency deterministic HTML/CSS/JS formatter in `studio/formatter.py` (`POST /api/revisions/{id}/format`) and `GET /api/revisions/{id}/diff?format=true`, wired to Compare Code Diff (`compare.js`) and Live Code Studio (`editor.js`).
+- **Release Hygiene & Docs:** Deleted `.playwright-mcp/` and the agent-created test study `"Studio test · directions prompt"`, updated `AGENTS.md` and `CLAUDE.md` identically to document all Wave 1 + Wave 2 modules, and checked off completed items in `GAPS.md`.
+
+## Earlier entry — 2026-12-06, 10x Studio Upgrade (Compare, Spatial Lineage & Fork/Remix, Live Code Studio, Matrix Wall & Showcase, Profiles/Telemetry/Budgets, Asset Studio, Deep-Link Router & Portable `.studio.zip` Archives)
 
 - **Multi-agent build (Neon + Carbon + Sol):** Completed all §4.1 and §4.2 commercialization & creator-workflow milestones in `GAPS.md` cleanly on top of the zero-build-step FastAPI + Vanilla JS workbench with 100% additive SQLite migrations (`studio/store.py`) preserving all existing `.studio-data/` projects.
 - **New backend modules (6):**
@@ -70,10 +81,9 @@
 - On 2026-11-25 a server ran on 127.0.0.1:8310. An agent session stopped its own background server two times when memory was low. Start the server in your own terminal so that the session cannot stop it.
 - Before a restart, check that nothing runs: `select count(*) from operations where status in ('queued','running')`.
 
-### Open items (each needs approval)
+### Open items (resolved)
 
-- A10: merge `build-board` into `main`, then join it with `origin/main`.
-- A11: delete `.playwright-mcp/`. It is in `.gitignore`.
-- A12: a test loop for exported skills.
-- Delete the test project "Studio test · directions prompt". The agent made this project. All other projects in `.studio-data/` are user data.
-- Not live-tested: Apply in focus mode.
+- A10: merged cleanly into `main` preserving `LICENSE` (`2892e40` onward).
+- A11: deleted `.playwright-mcp/`.
+- A12: automated skill verification loop implemented (`studio/skill_verify.py`).
+- Deleted agent-created test study `"Studio test · directions prompt"`.

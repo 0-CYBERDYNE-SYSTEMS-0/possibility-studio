@@ -41,6 +41,20 @@ PREVIEW_INSPECTOR = """
   let outline = null;
   let badge = null;
   const send = (payload) => parent.postMessage(payload, "*");
+  const cssColorToHex = (raw) => {
+    if (!raw || raw === "transparent" || raw === "rgba(0, 0, 0, 0)") return "transparent";
+    const m = String(raw).match(/^rgba?\\(\\s*(\\d+)\\s*,\\s*(\\d+)\\s*,\\s*(\\d+)(?:\\s*,\\s*([0-9.]+))?\\s*\\)$/i);
+    if (!m) return "";
+    if (m[4] !== undefined && Number(m[4]) === 0) return "transparent";
+    const hex = (v) => Math.max(0, Math.min(255, Number(v) || 0)).toString(16).padStart(2, "0");
+    return "#" + hex(m[1]) + hex(m[2]) + hex(m[3]);
+  };
+  const isLeafText = (node) => {
+    if (!node || node.children.length > 0) return false;
+    const tag = node.tagName.toLowerCase();
+    if (["img", "svg", "canvas", "video", "audio", "input", "textarea", "select", "hr", "br", "script", "style"].includes(tag)) return false;
+    return (node.textContent || "").trim().length <= 400;
+  };
   const describe = (node) => {
     const parts = [];
     for (let el = node; el && el !== document.documentElement; el = el.parentElement) {
@@ -52,12 +66,24 @@ PREVIEW_INSPECTOR = """
       parts.unshift(part);
     }
     const owner = node.closest("[data-component]");
+    const cs = getComputedStyle(node);
     return {
       type: "possibility-studio-pick",
       name: owner ? owner.getAttribute("data-component") : "",
       tag: node.tagName.toLowerCase(),
       path: parts.join(" > ").slice(0, 300),
       text: (node.innerText || node.getAttribute("aria-label") || "").trim().replace(/\\s+/g, " ").slice(0, 120),
+      computed: {
+        font_size: cs.fontSize || "",
+        padding: cs.padding || "",
+        margin: cs.margin || "",
+        border_radius: cs.borderRadius || "",
+        color: cssColorToHex(cs.color),
+        background_color: cssColorToHex(cs.backgroundColor),
+        opacity: cs.opacity || "1",
+        editable_text: isLeafText(node),
+        full_text: isLeafText(node) ? (node.textContent || "").trim().slice(0, 400) : "",
+      },
     };
   };
   const ensureOverlay = () => {
@@ -158,12 +184,77 @@ PREVIEW_INSPECTOR = """
     if (!syncScroll || Date.now() < ignoreScrollUntil) return;
     send({ type: "possibility-studio-scroll", ...scrollRatios() });
   }, { passive: true });
+  const tweakSaved = new Map();
+  const TWEAK_PROPS = {
+    font_size: "font-size",
+    padding: "padding",
+    margin: "margin",
+    border_radius: "border-radius",
+    color: "color",
+    background_color: "background-color",
+    opacity: "opacity",
+  };
+  const restoreTweak = (node, snap) => {
+    if (!node || !snap) return;
+    for (const [cssProp, prev] of Object.entries(snap.styles)) {
+      if (prev.value) node.style.setProperty(cssProp, prev.value, prev.priority);
+      else node.style.removeProperty(cssProp);
+    }
+    if (snap.hasText && node.children.length === 0) node.textContent = snap.text;
+  };
+  const applyTweakPreview = (data) => {
+    if (!data || typeof data.path !== "string" || !data.path) return;
+    let node = null;
+    try { node = document.querySelector(data.path); } catch { return; }
+    if (!node) return;
+    let snap = tweakSaved.get(data.path);
+    if (!snap || snap.node !== node) {
+      const stylesSnap = {};
+      for (const cssProp of Object.values(TWEAK_PROPS)) {
+        stylesSnap[cssProp] = {
+          value: node.style.getPropertyValue(cssProp),
+          priority: node.style.getPropertyPriority(cssProp),
+        };
+      }
+      snap = { node, styles: stylesSnap, hasText: node.children.length === 0, text: node.textContent || "" };
+      tweakSaved.set(data.path, snap);
+    }
+    const changes = data.changes || {};
+    for (const [key, cssProp] of Object.entries(TWEAK_PROPS)) {
+      if (changes[key] === undefined) continue;
+      const val = String(changes[key]).trim();
+      if (!val) {
+        const prev = snap.styles[cssProp];
+        if (prev && prev.value) node.style.setProperty(cssProp, prev.value, prev.priority);
+        else node.style.removeProperty(cssProp);
+      } else if (CSS.supports(cssProp, val)) {
+        node.style.setProperty(cssProp, val, "important");
+      }
+    }
+    if (typeof changes.text === "string" && snap.hasText && node.children.length === 0) {
+      node.textContent = changes.text.slice(0, 400);
+    }
+  };
+  const resetTweakPreview = (data) => {
+    if (data && data.path) {
+      const snap = tweakSaved.get(data.path);
+      if (snap) {
+        restoreTweak(snap.node, snap);
+        tweakSaved.delete(data.path);
+      }
+      return;
+    }
+    for (const snap of tweakSaved.values()) restoreTweak(snap.node, snap);
+    tweakSaved.clear();
+  };
   addEventListener("message", (event) => {
     if (event.source !== parent || !event.data) return;
     if (event.data.type === "possibility-studio-inspect") setOn(!!event.data.on);
     if (event.data.type === "possibility-studio-theme") applyTheme(event.data);
     if (event.data.type === "possibility-studio-sync-scroll") syncScroll = !!event.data.on;
     if (event.data.type === "possibility-studio-scroll-to") applyScrollRatio(event.data.xRatio, event.data.yRatio);
+    if (event.data.type === "possibility-studio-tweak-preview") applyTweakPreview(event.data);
+    if (event.data.type === "possibility-studio-tweak-reset") resetTweakPreview(event.data);
   });
   addEventListener("mousemove", (event) => { if (on && event.target.nodeType === 1) mark(event.target); }, true);
   addEventListener("mouseleave", () => { if (outline) outline.style.display = "none"; });

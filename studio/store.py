@@ -247,6 +247,41 @@ def init_db(root: Path) -> None:
                 asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
                 PRIMARY KEY (project_id, alias_id)
             );
+            CREATE TABLE IF NOT EXISTS skill_verifications (
+                id TEXT PRIMARY KEY,
+                skill_id TEXT NOT NULL REFERENCES skills(id) ON DELETE CASCADE,
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'passed', 'failed', 'error')),
+                brief TEXT NOT NULL,
+                source_html TEXT,
+                checks_json TEXT,
+                review_json TEXT,
+                summary TEXT,
+                error TEXT,
+                model TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS skill_verification_skill_created
+                ON skill_verifications(skill_id, created_at DESC);
+            CREATE TABLE IF NOT EXISTS revision_shares (
+                id TEXT PRIMARY KEY,
+                revision_id TEXT NOT NULL REFERENCES revisions(id) ON DELETE CASCADE,
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                token TEXT NOT NULL UNIQUE,
+                kind TEXT NOT NULL CHECK (kind IN ('local', 'herenow')),
+                title TEXT NOT NULL,
+                url TEXT NOT NULL,
+                slug TEXT,
+                version_id TEXT,
+                claim_token TEXT,
+                auth_mode TEXT NOT NULL DEFAULT 'local',
+                expires_at TEXT,
+                created_at TEXT NOT NULL,
+                revoked_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS share_revision_created
+                ON revision_shares(revision_id, created_at DESC);
             """
         )
         operation_columns = {
@@ -343,6 +378,16 @@ def mark_unfinished_interrupted(root: Path) -> int:
                 error = 'The studio restarted before this snapshot finished.',
                 updated_at = ?
             WHERE status = 'pending'
+            """,
+            (stamp,),
+        )
+        db.execute(
+            """
+            UPDATE skill_verifications
+            SET status = 'error',
+                error = 'The studio restarted before this skill verification finished.',
+                updated_at = ?
+            WHERE status IN ('pending', 'running')
             """,
             (stamp,),
         )

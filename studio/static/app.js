@@ -45,6 +45,11 @@
     telemetry: null,
     assetsStudio: null,
     router: null,
+    tweaker: null,
+    share: null,
+    batchOps: new Map(),
+    batchWatchers: new Map(),
+    skillVerifyTimer: null,
     projectCache: new Map(),
     revisionCache: new Map(),
     inflightPrefetch: new Map(),
@@ -399,6 +404,11 @@
       if (operation.status === "running") detail = operation.stage === "saving" ? "Publishing the edited HTML as a child version." : "Checking the edited page in the browser.";
       else if (operation.status === "succeeded") detail = "Saved as a new version with zero model calls.";
     }
+    if (operation.kind === "visual_tweak") {
+      title = { queued: "Queued · visual tweak", running: "Saving visual tweak", succeeded: "Visual tweak saved", interrupted: "Visual tweak interrupted" }[operation.status] || "Visual tweak failed";
+      if (operation.status === "running") detail = operation.stage === "saving" ? "Publishing the tweaked HTML as a child version." : "Applying visual style and copy tweaks.";
+      else if (operation.status === "succeeded") detail = "Saved as a new version ($0 model cost).";
+    }
     if (operation.kind === "fork") {
       title = { queued: "Queued · branch fork", running: "Forking branch", succeeded: "Branch ready", interrupted: "Fork interrupted" }[operation.status] || "Fork failed";
       if (operation.status === "running") detail = operation.stage === "saving" ? "Saving forked direction and version." : "Preparing the forked branch.";
@@ -582,7 +592,7 @@
 
   function updateBuildView(operation) {
     if (operation.kind === "directions") updateDirectionStream(operation);
-    if (["directions", "skill", "theme", "source_edit", "remix"].includes(operation.kind) || operation.status !== "running") {
+    if (["directions", "skill", "theme", "source_edit", "visual_tweak", "remix"].includes(operation.kind) || operation.status !== "running") {
       if (state.build && state.build.board && state.build.id === operation.id && operation.status !== "queued") {
         state.board.stop(operation.status === "succeeded" ? "done" : "failed");
       }
@@ -812,9 +822,42 @@
     renderProjectNav(searchInput ? searchInput.value : "");
   }
 
+  function findBuiltAlternativeForDirection(project, direction) {
+    if (!project || !direction) return null;
+    return (project.alternatives || []).find(
+      (alt) => alt.direction && (alt.direction.id === direction.id || alt.direction.title === direction.title)
+        && Array.isArray(alt.revisions) && alt.revisions.length > 0
+    ) || null;
+  }
+
+  function unbuiltLatestDirections(project) {
+    const result = project && project.latest_directions;
+    const dirs = (result && Array.isArray(result.directions)) ? result.directions : [];
+    return dirs.filter((d) => {
+      if (findBuiltAlternativeForDirection(project, d)) return false;
+      const b = state.batchOps.get(d.id);
+      if (b && ["queued", "running"].includes(b.status)) return false;
+      return true;
+    });
+  }
+
+  function batchStageLabel(entry) {
+    if (!entry) return "";
+    if (entry.status === "queued") return "Queued";
+    if (entry.status === "running") {
+      if (entry.stage === "checking") return "Checking…";
+      if (entry.stage === "repairing") return "Repairing…";
+      if (entry.stage === "saving") return "Saving…";
+      return "Generating…";
+    }
+    if (entry.status === "succeeded") return "Ready · Open ↗";
+    return "Failed";
+  }
+
   function drawDirections() {
     const grid = $("#directions-grid");
     const toolsBar = $("#directions-tools");
+    const buildAllBtn = $("#build-all-directions-btn");
     const cmpDirsBtn = $("#compare-directions-btn");
     const remixBar = $("#remix-bar");
     grid.replaceChildren();
@@ -825,12 +868,35 @@
       .filter((alt) => alt.origin && (!alt.revisions || alt.revisions.length === 0) && !["generating", "failed", "interrupted"].includes(alt.status));
     const builtAlts = (project && Array.isArray(project.alternatives) ? project.alternatives : [])
       .filter((alt) => Array.isArray(alt.revisions) && alt.revisions.length > 0);
+    const operationId = project && project.latest_directions_operation_id;
+    const unbuiltDirs = operationId ? unbuiltLatestDirections(project) : [];
+    const activeBatchCount = Array.from(state.batchOps.values()).filter((b) => ["queued", "running"].includes(b.status)).length;
 
+    if (buildAllBtn) {
+      const showBuildAll = Boolean(operationId) && (unbuiltDirs.length >= 2 || activeBatchCount > 0);
+      buildAllBtn.hidden = !showBuildAll;
+      if (activeBatchCount > 0) {
+        buildAllBtn.disabled = true;
+        buildAllBtn.textContent = `Building ${activeBatchCount} in parallel…`;
+      } else if (showBuildAll) {
+        buildAllBtn.disabled = state.busy;
+        buildAllBtn.replaceChildren(
+          document.createTextNode(unbuiltDirs.length === 3 ? "Build all 3 " : `Build remaining ${unbuiltDirs.length} `)
+        );
+        const arrow = document.createElement("span");
+        arrow.setAttribute("aria-hidden", "true");
+        arrow.textContent = "↗";
+        buildAllBtn.append(arrow);
+      }
+    }
+    if (cmpDirsBtn) {
+      cmpDirsBtn.hidden = builtAlts.length < 2;
+      cmpDirsBtn.classList.toggle("is-ready-highlight", builtAlts.length >= 2 && state.batchOps.size > 0);
+    }
     if (toolsBar) {
       const totalDirs = dirs.length + (project && project.alternatives ? project.alternatives.length : 0);
       toolsBar.hidden = totalDirs < 2;
     }
-    if (cmpDirsBtn) cmpDirsBtn.hidden = builtAlts.length < 2;
     if (remixBar && !remixBar.hidden && window.StudioLineage) {
       window.StudioLineage.mountRemix(remixBar, { project, onSubmitRemix: submitDirectionRemix });
     }
@@ -851,7 +917,6 @@
     for (const alt of unbuiltOriginAlts) {
       grid.append(directionCard(alt.direction, null, alt));
     }
-    const operationId = project.latest_directions_operation_id;
     for (const direction of dirs) grid.append(directionCard(direction, operationId, null));
   }
 
@@ -928,19 +993,49 @@
       choose.append(text, arrow);
       footer.append(choose);
     } else if (operationId) {
+      const batchEntry = state.batchOps.get(direction.id) || null;
+      const builtAlt = findBuiltAlternativeForDirection(state.project, direction);
+      const isRunningBatch = Boolean(batchEntry && ["queued", "running"].includes(batchEntry.status));
       const choose = makeButton("card-choose", "", () => chooseDirection(operationId, direction.id));
+      if (isRunningBatch || state.busy) {
+        choose.disabled = true;
+        choose.setAttribute("aria-disabled", "true");
+      }
       const text = document.createElement("span");
-      text.textContent = "Build this";
+      text.textContent = isRunningBatch ? batchStageLabel(batchEntry) : "Build this";
       const arrow = document.createElement("span");
       arrow.textContent = "↗";
       arrow.setAttribute("aria-hidden", "true");
       choose.append(text, arrow);
       footer.append(choose);
-      const builtAlt = (state.project && state.project.alternatives || []).find(
-        (alt) => alt.direction && (alt.direction.id === direction.id || alt.direction.title === direction.title)
-          && Array.isArray(alt.revisions) && alt.revisions.length > 0
-      );
-      if (builtAlt) {
+
+      if (batchEntry) {
+        if (batchEntry.status === "succeeded" || builtAlt) {
+          const targetRevId = (builtAlt && builtAlt.revisions[0] && builtAlt.revisions[0].id) || batchEntry.revisionId;
+          if (targetRevId) {
+            const readyBtn = document.createElement("button");
+            readyBtn.type = "button";
+            readyBtn.className = "card-batch-badge is-ready";
+            readyBtn.textContent = "Ready · Open ↗";
+            readyBtn.addEventListener("click", (event) => {
+              event.stopPropagation();
+              openRevision(targetRevId, false);
+            });
+            footer.append(readyBtn);
+          }
+        } else if (["queued", "running"].includes(batchEntry.status)) {
+          const pill = document.createElement("span");
+          pill.className = "card-batch-badge" + (batchEntry.status === "running" ? " is-running" : "");
+          pill.textContent = batchStageLabel(batchEntry);
+          footer.append(pill);
+        } else {
+          const failPill = document.createElement("span");
+          failPill.className = "card-batch-badge is-failed";
+          failPill.textContent = "Failed";
+          if (batchEntry.error) failPill.title = batchEntry.error;
+          footer.append(failPill);
+        }
+      } else if (builtAlt) {
         const badge = document.createElement("button");
         badge.type = "button";
         badge.className = "card-built-badge";
@@ -1054,6 +1149,10 @@
       mp4: "video/mp4",
       webm: "video/webm",
       glb: "model/gltf-binary",
+      mp3: "audio/mpeg",
+      ogg: "audio/ogg",
+      woff2: "font/woff2",
+      json: "application/json",
     };
     return types[extension] || file.type || "application/octet-stream";
   }
@@ -1305,22 +1404,37 @@
       }
       const saved = readActiveOperation(projectId);
       const operations = state.project.operations || [];
-      const pending = saved && saved.projectId === projectId
-        ? saved
-        : operations.find((item) => ["queued", "running"].includes(item.status))
-          || (operations[0] && operations[0].status === "interrupted" ? operations[0] : null);
-      if (pending) {
-        watchOperation({
-          id: pending.id,
-          kind: pending.kind,
-          alternativeId: pending.alternativeId || pending.alternative_id || null,
-          slot: pending.slot || null,
-          projectId,
-          epoch,
+      const activeProtoOps = operations.filter((item) => item.kind === "prototype" && ["queued", "running"].includes(item.status));
+      if (activeProtoOps.length >= 2) {
+        const altById = new Map((state.project.alternatives || []).map((a) => [a.id, a]));
+        const items = activeProtoOps.map((op) => {
+          const alt = altById.get(op.alternative_id);
+          return {
+            direction_id: (alt && alt.direction && alt.direction.id) || op.id,
+            alternative_id: op.alternative_id,
+            operation_id: op.id,
+            status: op.status,
+          };
         });
+        watchBatchOperations(projectId, items, epoch);
       } else {
-        setActivity(null, epoch);
-        setBanner("", false, false, epoch);
+        const pending = saved && saved.projectId === projectId
+          ? saved
+          : operations.find((item) => ["queued", "running"].includes(item.status))
+            || (operations[0] && operations[0].status === "interrupted" ? operations[0] : null);
+        if (pending) {
+          watchOperation({
+            id: pending.id,
+            kind: pending.kind,
+            alternativeId: pending.alternativeId || pending.alternative_id || null,
+            slot: pending.slot || null,
+            projectId,
+            epoch,
+          });
+        } else {
+          setActivity(null, epoch);
+          setBanner("", false, false, epoch);
+        }
       }
     } catch (error) {
       if (epoch === state.viewEpoch && state.projectId === projectId) {
@@ -1457,7 +1571,8 @@
       $("#revision-label").title = revision.instruction || "Starting prototype";
       updateRevisionStepper();
       $("#revision-model").textContent = revision.model
-        || (String(revision.instruction || "").startsWith("Colors:") ? "Color edit" : "Local edit");
+        || (revision.kind === "visual_tweak" ? "Live tweak ($0)"
+          : String(revision.instruction || "").startsWith("Colors:") ? "Color edit" : "Local edit");
       if (state.telemetry) state.telemetry.renderUsageChip(revision);
       const isBranchPoint = Boolean(window.StudioLineage && window.StudioLineage.hasChildren(state.project, revision.id));
       const branchCue = $("#branch-cue");
@@ -1779,12 +1894,190 @@
     });
   }
 
+  async function buildAllDirections() {
+    const project = state.project;
+    const projectId = state.projectId;
+    const operationId = project && project.latest_directions_operation_id;
+    if (!project || !projectId || !operationId || state.busy) return;
+    if (state.assetsUploading) {
+      showToast("Wait for the asset upload to finish before starting builds.");
+      return;
+    }
+    const unbuilt = unbuiltLatestDirections(project);
+    if (!unbuilt.length) return;
+    const epoch = state.viewEpoch;
+    const directionIds = unbuilt.map((d) => d.id);
+    const palettes = {};
+    for (const dirId of directionIds) {
+      const edited = state.cardPalettes[operationId + ":" + dirId];
+      if (edited) palettes[dirId] = edited;
+    }
+    const slot = projectId + ":batch:" + operationId + ":" + hashText(directionIds.join(",") + JSON.stringify(palettes));
+    const key = idempotencyKey(slot);
+    const btn = $("#build-all-directions-btn");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "Starting parallel builds…";
+    }
+    try {
+      const payload = await api("/api/projects/" + encodeURIComponent(projectId) + "/alternatives/batch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Idempotency-Key": key },
+        body: JSON.stringify({
+          direction_operation_id: operationId,
+          direction_ids: directionIds,
+          additional_instruction: "",
+          palettes,
+        }),
+      });
+      clearIdempotencyKey(slot);
+      const items = Array.isArray(payload.items) ? payload.items : [];
+      if (!items.length) return;
+      watchBatchOperations(projectId, items, epoch);
+    } catch (error) {
+      const handledBudget = state.telemetry && state.telemetry.handleBudgetError(error);
+      setBanner(error.message, true, false, epoch);
+      if (!handledBudget) showToast(error.message);
+      drawDirections();
+    }
+  }
+
+  function syncBatchSummaryActivity(projectId, epoch) {
+    if (epoch !== state.viewEpoch || projectId !== state.projectId) return;
+    const entries = Array.from(state.batchOps.values());
+    if (!entries.length) return;
+    const total = entries.length;
+    const ready = entries.filter((e) => e.status === "succeeded").length;
+    const failed = entries.filter((e) => ["failed", "interrupted"].includes(e.status)).length;
+    const active = entries.filter((e) => ["queued", "running"].includes(e.status));
+    if (active.length > 0) {
+      const msg = `Building ${total} directions in parallel · ${ready} of ${total} ready`;
+      setBanner(msg + (ready > 0 ? " — open any finished card while others complete." : "…"), false, true, epoch);
+      setActivity({
+        key: "batch:" + projectId,
+        status: "running",
+        title: `Parallel build (${ready}/${total} ready)`,
+        detail: ready > 0 ? "You can open or compare finished builds right away." : "Generating standalone HTML prototypes concurrently.",
+        createdAt: new Date().toISOString(),
+      }, epoch);
+    } else {
+      if (ready > 0) {
+        setBanner(
+          ready >= 2
+            ? `${ready} directions built in parallel — click Compare built directions ⇄ or open any card.`
+            : `${ready} direction built${failed ? ` (${failed} failed)` : ""}.`,
+          failed > 0 && ready === 0,
+          false,
+          epoch
+        );
+      } else if (failed > 0) {
+        const firstErr = entries.find((e) => e.error);
+        setBanner((firstErr && firstErr.error) || "Parallel builds stopped before saving.", true, false, epoch);
+      }
+      setActivity({
+        key: "batch:" + projectId,
+        status: ready > 0 ? "ready" : "failed",
+        title: ready > 0 ? `${ready} of ${total} directions ready` : "Parallel build failed",
+        detail: ready >= 2 ? "Compare built directions side-by-side or inspect each version." : (failed ? `${failed} build(s) failed.` : "Saved in exploration history."),
+        updatedAt: new Date().toISOString(),
+      }, epoch);
+    }
+  }
+
+  function watchBatchOperations(projectId, items, epoch) {
+    for (const item of items) {
+      state.batchOps.set(item.direction_id, {
+        directionId: item.direction_id,
+        alternativeId: item.alternative_id,
+        operationId: item.operation_id,
+        status: item.status || "queued",
+        stage: null,
+        revisionId: null,
+        error: null,
+      });
+    }
+    drawDirections();
+    syncBatchSummaryActivity(projectId, epoch);
+
+    for (const item of items) {
+      const opId = item.operation_id;
+      const dirId = item.direction_id;
+      if (!opId || state.batchWatchers.has(opId)) continue;
+      const bw = { cancelled: false, controller: null };
+      state.batchWatchers.set(opId, bw);
+      (async () => {
+        const isCurrent = () => !bw.cancelled && epoch === state.viewEpoch && projectId === state.projectId;
+        while (isCurrent()) {
+          try {
+            bw.controller = new AbortController();
+            const op = await api("/api/operations/" + encodeURIComponent(opId), { signal: bw.controller.signal });
+            bw.controller = null;
+            if (!isCurrent()) return;
+            const prev = state.batchOps.get(dirId) || {};
+            const nextEntry = {
+              ...prev,
+              status: op.status,
+              stage: op.stage || null,
+              revisionId: (op.result && op.result.revision_id) || prev.revisionId || null,
+              error: op.error || null,
+            };
+            const changed = prev.status !== nextEntry.status || prev.stage !== nextEntry.stage;
+            state.batchOps.set(dirId, nextEntry);
+            if (!["queued", "running"].includes(op.status)) {
+              if (op.status !== "succeeded") {
+                const errCode = op.error_code || (op.result && op.result.error_code);
+                if (errCode && state.telemetry) {
+                  state.telemetry.handleBudgetError({
+                    code: errCode,
+                    scope: op.result && op.result.scope,
+                    limit_usd_micros: op.result && op.result.limit_usd_micros,
+                    available_usd_micros: op.result && op.result.available_usd_micros,
+                    detail: op.error || "",
+                  });
+                }
+              } else if (state.router) {
+                state.router.broadcast("study-changed", {
+                  projectId,
+                  revisionId: nextEntry.revisionId,
+                });
+              }
+              await reloadProjectAfterOperation(projectId, epoch);
+              if (!isCurrent()) return;
+              loadProjects().catch(() => {});
+              drawDirections();
+              syncBatchSummaryActivity(projectId, epoch);
+              return;
+            }
+            if (changed) {
+              drawDirections();
+              syncBatchSummaryActivity(projectId, epoch);
+            }
+            await delay(950);
+          } catch (error) {
+            bw.controller = null;
+            if (!isCurrent() || error.name === "AbortError") return;
+            await delay(1500);
+          }
+        }
+      })().finally(() => {
+        if (state.batchWatchers.get(opId) === bw) state.batchWatchers.delete(opId);
+      });
+    }
+  }
+
   function detachWatchers() {
     for (const watcher of state.watchers.values()) {
       watcher.cancelled = true;
       if (watcher.controller) watcher.controller.abort();
     }
     state.watchers.clear();
+    for (const bw of state.batchWatchers.values()) {
+      bw.cancelled = true;
+      if (bw.controller) bw.controller.abort();
+    }
+    state.batchWatchers.clear();
+    state.batchOps.clear();
+    clearTimeout(state.skillVerifyTimer);
     resetBuildView();
     state.directionsStream = null;
   }
@@ -2365,6 +2658,9 @@
     syncTokenPresets();
     $("#request-timeout").value = state.settings.request_timeout || 180;
     $("#reasoning-effort").value = state.settings.reasoning_effort || "";
+    if ($("#settings-concurrency")) {
+      $("#settings-concurrency").value = state.settings.max_concurrent_builds || 3;
+    }
     const keyInput = $("#provider-key");
     keyInput.value = "";
     keyInput.type = "password";
@@ -2483,6 +2779,9 @@
       code_max_tokens: Number.parseInt($("#code-max-tokens").value, 10),
       request_timeout: Number.parseInt($("#request-timeout").value, 10),
       reasoning_effort: $("#reasoning-effort").value,
+      max_concurrent_builds: $("#settings-concurrency")
+        ? Math.max(1, Math.min(4, Number.parseInt($("#settings-concurrency").value, 10) || 3))
+        : 3,
       vision_supported: $("#vision-supported").checked,
       auto_repair: $("#auto-repair").checked,
       review_enabled: $("#review-enabled").checked,
@@ -2715,6 +3014,7 @@
         window.StudioLineage.mountRemix(bar, { project: state.project, onSubmitRemix: submitDirectionRemix });
       }
     });
+    $("#build-all-directions-btn").addEventListener("click", buildAllDirections);
     $("#compare-directions-btn").addEventListener("click", () => {
       const built = (state.project && state.project.alternatives || [])
         .filter((a) => Array.isArray(a.revisions) && a.revisions.length > 0);
@@ -2923,20 +3223,41 @@
 
   const MAX_TARGETS = 5;
 
+  function postToPreview(payload) {
+    const frame = $("#prototype-frame");
+    if (frame && frame.contentWindow) {
+      try { frame.contentWindow.postMessage(payload, "*"); } catch { /* ignore */ }
+    }
+  }
+
   function renderTargets() {
     const list = $("#target-list");
+    const activeTweakerPath = state.tweaker ? state.tweaker.activePath() : null;
     list.replaceChildren(...state.targets.map((target, index) => {
       const chip = document.createElement("li");
-      chip.className = "target-chip";
+      chip.className = "target-chip" + (activeTweakerPath === target.path ? " is-active" : "");
       const label = document.createElement("span");
       label.textContent = (target.name || target.tag) + (target.text ? ": " + shortText(target.text, 30) : "");
-      label.title = target.path;
+      label.title = target.path + " · click to tweak live";
+      label.style.cursor = "pointer";
+      label.addEventListener("click", () => {
+        if (state.tweaker) {
+          state.tweaker.inspectTarget(target);
+          renderTargets();
+        }
+      });
       const remove = document.createElement("button");
       remove.type = "button";
       remove.textContent = "×";
       remove.setAttribute("aria-label", "Remove " + (target.name || target.tag));
       remove.addEventListener("click", () => {
-        state.targets.splice(index, 1);
+        const [removed] = state.targets.splice(index, 1);
+        if (state.tweaker && removed) {
+          state.tweaker.removePath(removed.path);
+          if (state.targets.length > 0 && !state.tweaker.activePath()) {
+            state.tweaker.inspectTarget(state.targets[state.targets.length - 1]);
+          }
+        }
         renderTargets();
       });
       if (state.editor) {
@@ -2965,22 +3286,32 @@
 
   function clearTargets() {
     state.targets = [];
+    if (state.tweaker) state.tweaker.clear(true);
     renderTargets();
   }
 
   function addTarget(pick) {
     if (typeof pick.path !== "string" || !pick.path) return;
-    if (state.targets.some((item) => item.path === pick.path)) return;
+    const existing = state.targets.find((item) => item.path === pick.path);
+    if (existing) {
+      if (pick.computed && typeof pick.computed === "object") existing.computed = pick.computed;
+      if (state.tweaker) state.tweaker.inspectTarget(existing);
+      renderTargets();
+      return;
+    }
     if (state.targets.length >= MAX_TARGETS) {
       showToast("Pick up to " + MAX_TARGETS + " parts. Remove one to add another.");
       return;
     }
-    state.targets.push({
+    const newTarget = {
       name: String(pick.name || "").slice(0, 100),
       tag: String(pick.tag || "").slice(0, 30),
       path: pick.path.slice(0, 300),
       text: String(pick.text || "").slice(0, 120),
-    });
+      computed: (pick.computed && typeof pick.computed === "object") ? pick.computed : null,
+    };
+    state.targets.push(newTarget);
+    if (state.tweaker) state.tweaker.inspectTarget(newTarget);
     renderTargets();
     if (document.body.classList.contains("focus-mode")) {
       $("#focus-instruction").focus();
@@ -3647,6 +3978,195 @@ const VERDICTS = { ship: "Ready to ship", improve: "Worth improving", broken: "B
     bindBackdropClose(dialog);
   }
 
+  function resetSkillVerifyUI() {
+    clearTimeout(state.skillVerifyTimer);
+    const statusEl = $("#skill-verify-status");
+    const summaryEl = $("#skill-verify-summary");
+    const checksEl = $("#skill-verify-checks");
+    const wrapEl = $("#skill-verify-preview-wrap");
+    const frameEl = $("#skill-verify-frame");
+    const btnEl = $("#skill-verify-btn");
+    const hintEl = $("#skill-recipe-hint");
+    if (statusEl) {
+      statusEl.hidden = true;
+      statusEl.className = "lineage-kind-tag";
+      statusEl.textContent = "";
+    }
+    if (summaryEl) {
+      summaryEl.hidden = true;
+      summaryEl.textContent = "";
+    }
+    if (checksEl) {
+      checksEl.hidden = true;
+      checksEl.replaceChildren();
+    }
+    if (wrapEl) wrapEl.hidden = true;
+    if (frameEl) frameEl.removeAttribute("src");
+    if (btnEl) {
+      btnEl.disabled = false;
+      btnEl.textContent = "Test skill ↗";
+    }
+    if (hintEl) {
+      hintEl.textContent = "Untested recipe. Edit SKILL.md below if you want, save, then download the bundle.";
+    }
+  }
+
+  function formatSkillVerifyCheckPills(v) {
+    const pills = [];
+    const checks = v && v.checks && typeof v.checks === "object" ? v.checks : null;
+    if (checks) {
+      for (const [k, val] of Object.entries(checks)) {
+        if (val == null) continue;
+        const label = k.replace(/_/g, " ");
+        if (typeof val === "boolean") {
+          pills.push(`${val ? "✓" : "✕"} ${label}`);
+        } else if (typeof val === "string" || typeof val === "number") {
+          pills.push(`${label}: ${val}`);
+        } else if (typeof val === "object") {
+          if (typeof val.passed === "boolean") {
+            pills.push(`${val.passed ? "✓" : "✕"} ${label}`);
+          } else if (typeof val.ok === "boolean") {
+            pills.push(`${val.ok ? "✓" : "✕"} ${label}`);
+          } else if (val.status) {
+            pills.push(`${label}: ${val.status}`);
+          }
+        }
+      }
+    }
+    if (v && v.review && v.review.score != null) {
+      pills.push(`Review: ${Number(v.review.score).toFixed(1)}/10 (${v.review.verdict || "graded"})`);
+    }
+    return pills.slice(0, 10);
+  }
+
+  function renderSkillVerification(v) {
+    if (!v) return;
+    const statusEl = $("#skill-verify-status");
+    const summaryEl = $("#skill-verify-summary");
+    const checksEl = $("#skill-verify-checks");
+    const wrapEl = $("#skill-verify-preview-wrap");
+    const frameEl = $("#skill-verify-frame");
+    const btnEl = $("#skill-verify-btn");
+    const hintEl = $("#skill-recipe-hint");
+    const running = ["pending", "running"].includes(v.status);
+
+    if (statusEl) {
+      statusEl.hidden = false;
+      statusEl.className =
+        "lineage-kind-tag" +
+        (v.status === "passed" ? " is-pass" : ["failed", "error"].includes(v.status) ? " is-fail" : "");
+      statusEl.textContent =
+        {
+          pending: "Queued…",
+          running: "Testing skill…",
+          passed: "✓ Verified",
+          failed: "✕ Check failed",
+          error: "✕ Error",
+        }[v.status] || v.status;
+    }
+    if (hintEl && v.status === "passed") {
+      hintEl.textContent = "Verified recipe — built and checked on a fresh subject. Edit SKILL.md or download the bundle.";
+    }
+    if (btnEl) {
+      btnEl.disabled = running;
+      btnEl.textContent = running ? "Testing skill…" : "Test skill ↗";
+    }
+    const summaryTxt =
+      v.error ||
+      v.summary ||
+      (running ? "Generating a fresh standalone prototype from SKILL.md and running check_page.py + browser checks…" : "");
+    if (summaryEl) {
+      summaryEl.textContent = summaryTxt;
+      summaryEl.hidden = !summaryTxt;
+    }
+    const pills = formatSkillVerifyCheckPills(v);
+    if (checksEl) {
+      checksEl.replaceChildren(...pills.map((txt) => element("li", "", txt)));
+      checksEl.hidden = pills.length === 0;
+    }
+    if (wrapEl && frameEl) {
+      if (v.has_preview && v.preview_url) {
+        wrapEl.hidden = false;
+        const nextSrc = v.preview_url + (v.updated_at ? "?v=" + encodeURIComponent(v.updated_at) : "");
+        if (frameEl.getAttribute("src") !== nextSrc) frameEl.src = nextSrc;
+      } else {
+        wrapEl.hidden = true;
+        frameEl.removeAttribute("src");
+      }
+    }
+  }
+
+  function pollSkillVerification(verificationId, skillId) {
+    clearTimeout(state.skillVerifyTimer);
+    state.skillVerifyTimer = setTimeout(async () => {
+      if (!state.skill || state.skill.id !== skillId || !$("#skill-dialog").open) return;
+      try {
+        const item = await api("/api/skill-verifications/" + encodeURIComponent(verificationId));
+        if (!state.skill || state.skill.id !== skillId || !$("#skill-dialog").open) return;
+        renderSkillVerification(item);
+        if (["pending", "running"].includes(item.status)) {
+          pollSkillVerification(verificationId, skillId);
+        }
+      } catch {
+        // Ignore transient poll errors while modal stays open
+      }
+    }, 1300);
+  }
+
+  async function loadLatestSkillVerification(skillId) {
+    try {
+      const res = await api("/api/skills/" + encodeURIComponent(skillId) + "/verifications");
+      if (!state.skill || state.skill.id !== skillId) return;
+      const list = Array.isArray(res.verifications) ? res.verifications : [];
+      if (!list.length) return;
+      const latest = list[0];
+      renderSkillVerification(latest);
+      if (["pending", "running"].includes(latest.status)) {
+        pollSkillVerification(latest.id, skillId);
+      }
+    } catch {
+      // Verification history is optional when opening skill
+    }
+  }
+
+  async function runSkillVerification() {
+    if (!state.skill) return;
+    const skillId = state.skill.id;
+    const brief = ($("#skill-verify-brief") && $("#skill-verify-brief").value.trim()) || "";
+    const runReview = Boolean($("#skill-verify-review") && !$("#skill-verify-review").disabled && $("#skill-verify-review").checked);
+    const btnEl = $("#skill-verify-btn");
+    if (btnEl) {
+      btnEl.disabled = true;
+      btnEl.textContent = "Starting test…";
+    }
+    try {
+      const res = await api("/api/skills/" + encodeURIComponent(skillId) + "/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ brief, run_review: runReview }),
+      });
+      const verId = res.verification_id || res.id;
+      renderSkillVerification({
+        id: verId,
+        skill_id: skillId,
+        status: res.status || "pending",
+        brief: res.brief || brief,
+        summary: "",
+        checks: null,
+        has_preview: false,
+      });
+      if (verId) pollSkillVerification(verId, skillId);
+    } catch (error) {
+      if (btnEl) {
+        btnEl.disabled = false;
+        btnEl.textContent = "Test skill ↗";
+      }
+      if (!(state.telemetry && state.telemetry.handleBudgetError(error))) {
+        showToast(error.message);
+      }
+    }
+  }
+
   function setupSkillExport() {
     const dialog = $("#skill-dialog");
     $("#export-skill").addEventListener("click", openSkillExport);
@@ -3669,6 +4189,12 @@ const VERDICTS = { ship: "Ready to ship", improve: "Worth improving", broken: "B
       });
     });
     $("#skill-save").addEventListener("click", saveSkillEdit);
+    $("#skill-verify-btn").addEventListener("click", runSkillVerification);
+    dialog.addEventListener("close", () => {
+      clearTimeout(state.skillVerifyTimer);
+      const frameEl = $("#skill-verify-frame");
+      if (frameEl) frameEl.removeAttribute("src");
+    });
     bindBackdropClose(dialog);
   }
 
@@ -3756,7 +4282,15 @@ const VERDICTS = { ship: "Ready to ship", improve: "Worth improving", broken: "B
       }));
       $("#skill-md").value = skill.skill_md;
       $("#skill-download").href = "/api/skills/" + encodeURIComponent(skill.id) + "/bundle";
+      resetSkillVerifyUI();
+      const revCheck = $("#skill-verify-review");
+      if (revCheck) {
+        const canVision = Boolean(state.settings.vision_supported || state.settings.review_model);
+        revCheck.disabled = !canVision;
+        if (!canVision) revCheck.checked = false;
+      }
       if (!$("#skill-dialog").open) $("#skill-dialog").showModal();
+      loadLatestSkillVerification(skill.id);
     } catch (error) {
       showToast(error.message);
     }
@@ -4412,6 +4946,7 @@ const VERDICTS = { ship: "Ready to ship", improve: "Worth improving", broken: "B
           { group: "Tools", label: document.body.classList.contains("panel-folded") ? "Unfold tool panel" : "Fold tool panel", hint: "Expand canvas space", kbd: MOD_GLYPH + "\\", run: () => state.panel && state.panel.toggleFold() },
           { group: "Tools", label: "Independent visual review", hint: "Grade screenshots against criteria", run: () => openReview() },
           { group: "Tools", label: "Back to directions", hint: "View, synthesize, or generate directions", run: () => $("#back-to-directions").click() },
+          { group: "Tools", label: "Share live link (Tailnet / here.now)", hint: "Copy revocable studio URL or publish instant public site", run: () => state.share && state.share.open() },
           { group: "Tools", label: "Showcase presentation card", hint: "2× Retina board with palette, desktop & mobile", run: () => $("#export-showcase").click() },
           { group: "Tools", label: "Export 2× PNG snapshot", hint: "Crisp 2560 × 1600 capture", run: () => $("#export-snapshot-desktop").click() },
           { group: "Tools", label: "Export HTML file", hint: "Standalone runnable page", run: () => $("#export-link").click() },
@@ -4421,6 +4956,14 @@ const VERDICTS = { ship: "Ready to ship", improve: "Worth improving", broken: "B
       }
 
       if (hasProject) {
+        if (state.project && state.project.latest_directions_operation_id && unbuiltLatestDirections(state.project).length >= 2) {
+          cmds.push({
+            group: "Tools",
+            label: "Build all directions in parallel",
+            hint: "Generate runnable prototypes for unbuilt directions concurrently",
+            run: () => buildAllDirections(),
+          });
+        }
         cmds.push(
           { group: "Tools", label: "Spatial lineage map & branches", hint: "Visual DAG, forks & direction synthesis", kbd: "G", run: () => state.lineageMap && state.lineageMap.open(state.project, state.activeRevisionId) },
           { group: "Tools", label: "Study details, reference & files", hint: "Edit title, reference image, quota & assets", run: () => $("#open-details").click() },
@@ -4725,6 +5268,27 @@ const VERDICTS = { ship: "Ready to ship", improve: "Worth improving", broken: "B
     });
   }
 
+  async function submitVisualTweak(tweakPayload) {
+    const revisionId = state.activeRevisionId;
+    if (!revisionId || !state.projectId) return;
+    const body = {
+      selector_path: tweakPayload.selector_path,
+      component_name: tweakPayload.component_name || "",
+      tag: tweakPayload.tag || "",
+      text_before: tweakPayload.text_before || "",
+      changes: tweakPayload.changes || {},
+      instruction: "",
+      browser_check: false,
+    };
+    const slot = state.projectId + ":tweak:" + revisionId + ":" + hashText(JSON.stringify(body));
+    await startRequest({
+      path: "/api/revisions/" + encodeURIComponent(revisionId) + "/tweak",
+      body,
+      slot,
+      kind: "visual_tweak",
+    });
+  }
+
   function setupWorkbenchModules() {
     const lineageDialog = $("#lineage-dialog");
     const showcaseDialog = $("#showcase-dialog");
@@ -4874,7 +5438,10 @@ const VERDICTS = { ship: "Ready to ship", improve: "Worth improving", broken: "B
             if (details.open) details.close();
             if (state.panel) state.panel.show("edit");
             const field = $("#refine-instruction");
-            const token = `Use attached file "${asset.name}" (studio-asset:${asset.id})`;
+            const isJson = String(asset.media_type || "") === "application/json";
+            const token = isJson
+              ? `Use attached JSON dataset "${asset.name}" (STUDIO_DATA["${asset.id}"] or studio-asset:${asset.id})`
+              : `Use attached file "${asset.name}" (studio-asset:${asset.id})`;
             const nextVal = field.value.trim() ? field.value.trim() + "\n" + token : token;
             setField(field, nextVal.slice(0, 2000));
             fitField(field);
@@ -4889,6 +5456,37 @@ const VERDICTS = { ship: "Ready to ship", improve: "Worth improving", broken: "B
             populateDetailsDialog();
             if (state.router) state.router.broadcast("study-changed", { projectId: pid });
           },
+        },
+      });
+    }
+
+    if (window.StudioTweaker) {
+      state.tweaker = window.StudioTweaker.create({
+        mountEl: $("#visual-tweaker"),
+        hooks: {
+          postToPreview,
+          onCommitTweak: submitVisualTweak,
+        },
+      });
+    }
+
+    const shareDialog = $("#share-dialog");
+    if (shareDialog) bindBackdropClose(shareDialog);
+    if (window.StudioShare && shareDialog) {
+      state.share = window.StudioShare.create({
+        dialog: shareDialog,
+        openTriggerBtn: $("#export-share"),
+        localBtn: $("#share-local-btn"),
+        herenowBtn: $("#share-herenow-btn"),
+        herenowNoteEl: $("#share-herenow-note"),
+        statusEl: $("#share-status"),
+        errorEl: $("#share-error"),
+        listEl: $("#share-list"),
+        hooks: {
+          api,
+          showToast,
+          getActiveRevisionId: () => state.activeRevisionId,
+          getStudyTitle: () => (state.project && state.project.title) || "",
         },
       });
     }

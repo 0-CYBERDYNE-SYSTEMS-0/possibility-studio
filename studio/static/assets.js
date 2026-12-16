@@ -25,8 +25,37 @@
       mp4: "video/mp4",
       webm: "video/webm",
       glb: "model/gltf-binary",
+      mp3: "audio/mpeg",
+      ogg: "audio/ogg",
+      woff2: "font/woff2",
+      json: "application/json",
     };
     return map[ext] || file.type || "application/octet-stream";
+  }
+
+  const ASSET_ACCEPT =
+    ".png,.jpg,.jpeg,.webp,.mp4,.webm,.glb,.mp3,.ogg,.woff2,.json," +
+    "image/png,image/jpeg,image/webp,video/mp4,video/webm,model/gltf-binary," +
+    "audio/mpeg,audio/ogg,font/woff2,application/json";
+
+  function summarizeJsonValue(parsed) {
+    if (Array.isArray(parsed)) {
+      const count = parsed.length;
+      const sampleKeys =
+        count > 0 && parsed[0] && typeof parsed[0] === "object" && !Array.isArray(parsed[0])
+          ? Object.keys(parsed[0]).slice(0, 4)
+          : [];
+      return (
+        `Array · ${count} ${count === 1 ? "item" : "items"}` +
+        (sampleKeys.length ? ` · fields: ${sampleKeys.join(", ")}` : "")
+      );
+    }
+    if (parsed && typeof parsed === "object") {
+      const keys = Object.keys(parsed);
+      const shown = keys.slice(0, 5).join(", ") + (keys.length > 5 ? "…" : "");
+      return `Object · ${keys.length} ${keys.length === 1 ? "key" : "keys"}` + (shown ? `: ${shown}` : "");
+    }
+    return `JSON ${typeof parsed}`;
   }
 
   function create({
@@ -38,6 +67,8 @@
     hooks,
   }) {
     let popoverOpen = false;
+    const loadedFontFamilies = new Set();
+    const jsonSummaryCache = new Map();
 
     async function refreshQuota(projectId) {
       if (!quotaMount || !projectId) return;
@@ -85,10 +116,70 @@
         box.addEventListener("pointerenter", () => vid.play().catch(() => {}));
         box.addEventListener("pointerleave", () => { vid.pause(); vid.currentTime = 0; });
         box.append(vid);
+      } else if (type.startsWith("audio/")) {
+        box.textContent = "AUDIO";
+      } else if (type === "font/woff2") {
+        box.textContent = "FONT";
+      } else if (type === "application/json") {
+        box.textContent = "JSON";
       } else {
         box.textContent = "3D GLB";
       }
       return box;
+    }
+
+    function buildRichPreview(projectId, asset, card) {
+      const type = String(asset.media_type || "");
+      const url = assetUrl(projectId, asset);
+      if (type.startsWith("audio/")) {
+        card.classList.add("is-wide-asset");
+        const player = el("audio", "asset-audio-player");
+        player.controls = true;
+        player.preload = "metadata";
+        player.src = url;
+        return player;
+      }
+      if (type === "font/woff2") {
+        card.classList.add("is-wide-asset");
+        const specimen = el("div", "asset-font-specimen", "Aa Bb Cc 0123");
+        const familyName = "StudioAssetFont_" + String(asset.id || "").replace(/[^A-Za-z0-9_]/g, "");
+        if (typeof FontFace !== "undefined" && document.fonts) {
+          if (loadedFontFamilies.has(familyName)) {
+            specimen.style.fontFamily = `"${familyName}", var(--serif, Georgia, serif)`;
+          } else {
+            loadedFontFamilies.add(familyName);
+            const face = new FontFace(familyName, `url("${url}")`);
+            face
+              .load()
+              .then((loaded) => {
+                document.fonts.add(loaded);
+                specimen.style.fontFamily = `"${familyName}", var(--serif, Georgia, serif)`;
+              })
+              .catch(() => {
+                loadedFontFamilies.delete(familyName);
+              });
+          }
+        }
+        return specimen;
+      }
+      if (type === "application/json") {
+        const cacheKey = `${asset.id}:${asset.size || 0}`;
+        const summary = el("div", "asset-json-summary", jsonSummaryCache.get(cacheKey) || "Inspecting JSON…");
+        if (!jsonSummaryCache.has(cacheKey) && Number(asset.size || 0) <= 5 * 1024 * 1024) {
+          fetch(url, { credentials: "same-origin" })
+            .then((r) => (r.ok ? r.json() : Promise.reject(new Error("HTTP " + r.status))))
+            .then((parsed) => {
+              const label = summarizeJsonValue(parsed);
+              jsonSummaryCache.set(cacheKey, label);
+              summary.textContent = label;
+            })
+            .catch(() => {
+              summary.textContent = "JSON dataset · ready for STUDIO_DATA";
+            });
+        }
+        return summary;
+      }
+      return null;
     }
 
     function renderAssetList(project, revision) {
@@ -118,6 +209,9 @@
           `${(asset.media_type || "file").split("/").pop()} · ${formatSize(asset.size)}${inUse ? " · in use" : ""}`
         );
 
+        const type = String(asset.media_type || "");
+        const richPreview = buildRichPreview(project.id, asset, card);
+
         const acts = el("div", "asset-card-actions");
 
         const useBtn = el("button", "asset-mini-btn", "Use in edit");
@@ -136,10 +230,24 @@
           });
         });
 
+        let copyDataBtn = null;
+        if (type === "application/json") {
+          copyDataBtn = el("button", "asset-mini-btn", "Copy STUDIO_DATA");
+          copyDataBtn.type = "button";
+          copyDataBtn.title = `Copy STUDIO_DATA["${asset.id}"] snippet`;
+          copyDataBtn.addEventListener("click", () => {
+            const snippet = `STUDIO_DATA["${asset.id}"]`;
+            navigator.clipboard?.writeText(snippet).then(() => {
+              copyDataBtn.textContent = "Copied!";
+              setTimeout(() => { copyDataBtn.textContent = "Copy STUDIO_DATA"; }, 1200);
+            });
+          });
+        }
+
         const replaceInput = el("input");
         replaceInput.type = "file";
         replaceInput.hidden = true;
-        replaceInput.accept = ".png,.jpg,.jpeg,.webp,.mp4,.webm,.glb";
+        replaceInput.accept = ASSET_ACCEPT;
         const replaceBtn = el("button", "asset-mini-btn", "Replace");
         replaceBtn.type = "button";
         replaceBtn.addEventListener("click", () => replaceInput.click());
@@ -178,8 +286,12 @@
           }
         });
 
-        acts.append(useBtn, copyBtn, replaceBtn, replaceInput, delBtn);
-        body.append(nameEl, meta, acts);
+        acts.append(useBtn, copyBtn);
+        if (copyDataBtn) acts.append(copyDataBtn);
+        acts.append(replaceBtn, replaceInput, delBtn);
+        body.append(nameEl, meta);
+        if (richPreview) body.append(richPreview);
+        body.append(acts);
         card.append(thumb, body);
         assetsListEl.append(card);
       }
@@ -337,5 +449,5 @@
     };
   }
 
-  window.StudioAssets = { create };
+  window.StudioAssets = { create, mediaTypeForFile, ASSET_ACCEPT };
 })();

@@ -79,6 +79,7 @@
     let checkBox = null;
     let saveBtn = null;
     let discardBtn = null;
+    let formatBtn = null;
 
     function buildUI() {
       mountEl.replaceChildren();
@@ -109,6 +110,10 @@
       const previewBar = el("div", "editor-preview-bar");
       previewBar.append(el("strong", "", "Sandboxed hot-preview"));
       const previewBtns = el("div", "profiles-actions");
+      formatBtn = el("button", "compare-mini-btn", "✨ Format");
+      formatBtn.type = "button";
+      formatBtn.title = "Pretty-format HTML, CSS, and JS indentation";
+      formatBtn.addEventListener("click", () => formatSource());
       const autoBtn = el("button", "compare-mini-btn", "Auto-run");
       autoBtn.type = "button";
       autoBtn.setAttribute("aria-pressed", String(autoRun));
@@ -120,7 +125,7 @@
       const runNowBtn = el("button", "compare-mini-btn", "↻ Run");
       runNowBtn.type = "button";
       runNowBtn.addEventListener("click", () => schedulePreview(true, true));
-      previewBtns.append(autoBtn, runNowBtn);
+      previewBtns.append(formatBtn, autoBtn, runNowBtn);
       previewBar.append(previewBtns);
 
       const frameWrap = el("div", "editor-preview-frame-wrap");
@@ -311,6 +316,69 @@
       }
     }
 
+    async function formatSource() {
+      if (!editing || !textarea || !revisionId || !textarea.value.trim()) return;
+      if (formatBtn) formatBtn.disabled = true;
+      try {
+        const res = await hooks.api("/api/revisions/" + encodeURIComponent(revisionId) + "/format", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ source_html: textarea.value }),
+        });
+        if (!editing || !res || typeof res.formatted_html !== "string") return;
+        const changed = res.formatted_html !== textarea.value;
+        textarea.value = res.formatted_html;
+        textarea.setSelectionRange(0, 0);
+        textarea.scrollTop = 0;
+        textarea.scrollLeft = 0;
+        if (backdropPre) {
+          backdropPre.scrollTop = 0;
+          backdropPre.scrollLeft = 0;
+        }
+        if (gutterEl) gutterEl.scrollTop = 0;
+        syncHighlightNow();
+        updateLandmarks();
+        clearTimeout(previewTimer);
+        const check = clientValidateHtml(textarea.value);
+        const hardBlocked = !textarea.value.trim() || check.bytes > MAX_BYTES;
+        if (saveBtn) saveBtn.disabled = hardBlocked || textarea.value === baseHtml;
+        const before = res.lines_before != null ? res.lines_before : "?";
+        const after = res.lines_after != null ? res.lines_after : textarea.value.split("\n").length;
+        const summary = changed
+          ? `✓ Formatted · ${before} → ${after} lines`
+          : `✓ Already formatted · ${after} lines`;
+        lintStatus.textContent = summary;
+        lintStatus.classList.remove("is-invalid");
+
+        if (autoRun && changed && !hardBlocked) {
+          const serial = ++draftReqSerial;
+          hooks
+            .api("/api/revisions/" + encodeURIComponent(revisionId) + "/preview-draft", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ source_html: textarea.value }),
+            })
+            .then((draft) => {
+              if (serial !== draftReqSerial || !editing) return;
+              if (draft && draft.preview_url && draftFrame) {
+                draftFrame.src = draft.preview_url;
+              }
+              lintStatus.textContent = `${summary} · ${(Number(draft.byte_length || check.bytes) / 1024).toFixed(1)} KB`;
+              lintStatus.classList.remove("is-invalid");
+            })
+            .catch((error) => {
+              if (serial !== draftReqSerial || !editing) return;
+              lintStatus.textContent = "✕ " + (error.message || "Invalid standalone HTML.");
+              lintStatus.classList.add("is-invalid");
+            });
+        }
+      } catch (error) {
+        hooks.showToast(error.message || "Could not format HTML.");
+      } finally {
+        if (formatBtn) formatBtn.disabled = false;
+      }
+    }
+
     async function commitSave() {
       if (!editing || !textarea || !revisionId) return;
       const check = clientValidateHtml(textarea.value);
@@ -345,11 +413,24 @@
       }
       if (!textarea) buildUI();
       textarea.value = baseHtml;
+      textarea.setSelectionRange(0, 0);
+      textarea.scrollTop = 0;
+      textarea.scrollLeft = 0;
+      if (backdropPre) {
+        backdropPre.scrollTop = 0;
+        backdropPre.scrollLeft = 0;
+      }
+      if (gutterEl) gutterEl.scrollTop = 0;
       if (noteInput) noteInput.value = "";
       syncHighlightNow();
       updateLandmarks();
       schedulePreview(true);
-      requestAnimationFrame(() => textarea.focus());
+      requestAnimationFrame(() => {
+        textarea.focus({ preventScroll: true });
+        textarea.setSelectionRange(0, 0);
+        textarea.scrollLeft = 0;
+        if (backdropPre) backdropPre.scrollLeft = 0;
+      });
     }
 
     toggleBtn.addEventListener("click", () => setEditing(!editing));

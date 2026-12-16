@@ -6,10 +6,12 @@ from importlib import import_module
 
 from fastapi import FastAPI, HTTPException, Query, Request
 
+from .formatter import format_html
 from .store import connect, json_load
 
 MAX_LINES = 10_000
 MAX_LINE_PAIRS = 2_000_000
+MAX_FORMATTED_LINE_PAIRS = 10_000_000
 MAX_HUNK_BYTES = 200 * 1024
 
 
@@ -125,34 +127,43 @@ def _hunks(matcher, before, after, context):
     return hunks, False
 
 
-def compare_revisions(before: dict, after: dict, *, context: int = 3) -> dict:
+def compare_revisions(
+    before: dict,
+    after: dict,
+    *,
+    context: int = 3,
+    format_source: bool = False,
+) -> dict:
     """Compare revision records with optional decoded checks and latest review observations."""
     if not 0 <= context <= 10:
         raise ValueError("Diff context must be between zero and ten.")
-    old, new = before["source_html"], after["source_html"]
+    raw_old, raw_new = before["source_html"], after["source_html"]
+    old = format_html(raw_old) if format_source else raw_old
+    new = format_html(raw_new) if format_source else raw_new
     identical = old == new
     old_lines, new_lines = old.splitlines(keepends=True), new.splitlines(keepends=True)
     hunks, added, removed = [], 0, 0
     truncated = False
     if not identical:
+        pair_limit = MAX_FORMATTED_LINE_PAIRS if format_source else MAX_LINE_PAIRS
         if (max(len(old_lines), len(new_lines)) > MAX_LINES
-                or len(old_lines) * len(new_lines) > MAX_LINE_PAIRS):
+                or len(old_lines) * len(new_lines) > pair_limit):
             truncated, added, removed = True, None, None
         else:
             matcher = SequenceMatcher(None, old_lines, new_lines, autojunk=False)
             added = sum(j2 - j1 for op, _, _, j1, j2 in matcher.get_opcodes() if op != "equal")
             removed = sum(i2 - i1 for op, i1, i2, _, _ in matcher.get_opcodes() if op != "equal")
             hunks, truncated = _hunks(matcher, old_lines, new_lines, context)
-    old_tokens, new_tokens = _tokens(old), _tokens(new)
+    old_tokens, new_tokens = _tokens(raw_old), _tokens(raw_new)
     old_metrics = _metrics(before.get("checks") or {}, before.get("review") or {})
     new_metrics = _metrics(after.get("checks") or {}, after.get("review") or {})
     return {
         "from_revision_id": before["id"], "to_revision_id": after["id"],
-        "identical": identical, "truncated": truncated,
-        "stats": {"bytes_before": len(old.encode()), "bytes_after": len(new.encode()),
+        "identical": identical, "truncated": truncated, "formatted": bool(format_source),
+        "stats": {"bytes_before": len(raw_old.encode()), "bytes_after": len(raw_new.encode()),
                   "added_lines": added, "removed_lines": removed},
         "hunks": hunks,
-        "sections": _section_changes(old, new),
+        "sections": _section_changes(raw_old, raw_new),
         "tokens": [
             {"kind": kind, "key": key, "before": old_tokens.get((kind, key)),
              "after": new_tokens.get((kind, key))}
@@ -169,7 +180,11 @@ def compare_revisions(before: dict, after: dict, *, context: int = 3) -> dict:
 def register_routes(app: FastAPI) -> None:
     @app.get("/api/revisions/{revision_id}/diff")
     def revision_diff(
-        revision_id: str, request: Request, against: str, context: int = Query(3, ge=0, le=10),
+        revision_id: str,
+        request: Request,
+        against: str,
+        context: int = Query(3, ge=0, le=10),
+        format: bool = Query(False),
     ):
         def load(db, identifier):
             row = db.execute(
@@ -188,4 +203,4 @@ def register_routes(app: FastAPI) -> None:
         with connect(request.app.state.data_dir) as db:
             db.execute("BEGIN")
             before, after = load(db, against), load(db, revision_id)
-        return compare_revisions(before, after, context=context)
+        return compare_revisions(before, after, context=context, format_source=format)

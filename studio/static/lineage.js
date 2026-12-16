@@ -6,6 +6,7 @@
     refine: "✎ Refine",
     theme: "◐ Colors",
     source_edit: "</> Code",
+    visual_tweak: "✦ Tweak",
     fork: "⑂ Fork",
   };
 

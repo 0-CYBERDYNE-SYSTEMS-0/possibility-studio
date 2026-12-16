@@ -18,6 +18,7 @@ from .store import connect, now
 
 
 MAX_ASSET_BYTES = 20 * 1024 * 1024
+MAX_JSON_ASSET_BYTES = 5 * 1024 * 1024
 MAX_PROJECT_ASSETS_BYTES = 50 * 1024 * 1024
 MAX_RENDER_ASSET_BYTES = 2 * MAX_PROJECT_ASSETS_BYTES
 ASSET_TYPES = {
@@ -27,8 +28,39 @@ ASSET_TYPES = {
     "video/mp4": ".mp4",
     "video/webm": ".webm",
     "model/gltf-binary": ".glb",
+    "audio/mpeg": ".mp3",
+    "audio/ogg": ".ogg",
+    "font/woff2": ".woff2",
+    "application/json": ".json",
 }
+ASSET_TYPE_ALIASES = {
+    "audio/mp3": "audio/mpeg",
+    "application/ogg": "audio/ogg",
+    "application/font-woff2": "font/woff2",
+    "text/json": "application/json",
+}
+EXT_MEDIA_TYPES = {
+    ".glb": "model/gltf-binary",
+    ".mp3": "audio/mpeg",
+    ".ogg": "audio/ogg",
+    ".woff2": "font/woff2",
+    ".json": "application/json",
+}
+SUPPORTED_ASSET_MESSAGE = (
+    "Attach a PNG, JPEG, WebP, MP4, WebM, GLB, MP3, OGG, WOFF2, or JSON asset."
+)
 ASSET_ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+
+def canonicalize_media_type(media_type: str, name: str = "") -> str:
+    canonical = (media_type or "").split(";", 1)[0].strip().lower()
+    canonical = ASSET_TYPE_ALIASES.get(canonical, canonical)
+    if canonical in {"", "application/octet-stream"}:
+        lower_name = (name or "").strip().lower()
+        for ext, mapped in EXT_MEDIA_TYPES.items():
+            if lower_name.endswith(ext):
+                return mapped
+    return canonical
 
 
 def clean_asset_name(value: str) -> str:
@@ -38,15 +70,44 @@ def clean_asset_name(value: str) -> str:
     return name or "Untitled asset"
 
 
+def _valid_mp3(data: bytes) -> bool:
+    if len(data) >= 10 and data[:3] == b"ID3":
+        return all(b < 0x80 for b in data[6:10])
+    if len(data) >= 4 and data[0] == 0xFF and (data[1] & 0xE0) == 0xE0:
+        version = (data[1] >> 3) & 0x03
+        layer = (data[1] >> 1) & 0x03
+        return version != 1 and layer != 0
+    return False
+
+
+def _valid_ogg(data: bytes) -> bool:
+    return len(data) >= 28 and data[:4] == b"OggS"
+
+
+def _valid_woff2(data: bytes) -> bool:
+    if len(data) < 48 or data[:4] != b"wOF2":
+        return False
+    declared_length = struct.unpack_from(">I", data, 8)[0]
+    return declared_length == len(data)
+
+
+def _valid_json(data: bytes) -> bool:
+    try:
+        json.loads(data.decode("utf-8"))
+        return True
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return False
+
+
 def validate_asset(media_type: str, name: str, data: bytes) -> tuple[str, str]:
-    canonical = media_type.strip().lower()
-    if canonical == "application/octet-stream" and name.lower().endswith(".glb"):
-        canonical = "model/gltf-binary"
+    canonical = canonicalize_media_type(media_type, name)
     extension = ASSET_TYPES.get(canonical)
     if not extension:
-        raise ValueError("Attach a PNG, JPEG, WebP, MP4, WebM, or GLB asset.")
+        raise ValueError(SUPPORTED_ASSET_MESSAGE)
     if not data or len(data) > MAX_ASSET_BYTES:
         raise ValueError("Each asset must be smaller than 20 MB.")
+    if canonical == "application/json" and len(data) > MAX_JSON_ASSET_BYTES:
+        raise ValueError("JSON data assets must be smaller than 5 MB.")
     if canonical == "image/png":
         valid = data.startswith(b"\x89PNG\r\n\x1a\n") and len(data) >= 24 and b"IEND" in data[-16:]
     elif canonical == "image/jpeg":
@@ -57,8 +118,18 @@ def validate_asset(media_type: str, name: str, data: bytes) -> tuple[str, str]:
         valid = len(data) >= 12 and data[4:8] == b"ftyp"
     elif canonical == "video/webm":
         valid = data.startswith(b"\x1a\x45\xdf\xa3")
-    else:
+    elif canonical == "model/gltf-binary":
         valid = _valid_glb(data)
+    elif canonical == "audio/mpeg":
+        valid = _valid_mp3(data)
+    elif canonical == "audio/ogg":
+        valid = _valid_ogg(data)
+    elif canonical == "font/woff2":
+        valid = _valid_woff2(data)
+    elif canonical == "application/json":
+        valid = _valid_json(data)
+    else:
+        valid = False
     if not valid:
         raise ValueError("The file content does not match its declared asset type.")
     return canonical, extension
@@ -316,11 +387,9 @@ def register_lifecycle_routes(app: FastAPI) -> None:
     ):
         root: Path = request.app.state.data_dir
         clean_name = clean_asset_name(name)
-        media_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
-        if media_type == "application/octet-stream" and clean_name.lower().endswith(".glb"):
-            media_type = "model/gltf-binary"
+        media_type = canonicalize_media_type(request.headers.get("content-type", ""), clean_name)
         if media_type not in ASSET_TYPES:
-            raise HTTPException(415, "Attach a PNG, JPEG, WebP, MP4, WebM, or GLB asset.")
+            raise HTTPException(415, SUPPORTED_ASSET_MESSAGE)
         content_length = request.headers.get("content-length")
         if content_length:
             try:
@@ -369,6 +438,19 @@ def render_assets(
     if any(not ASSET_ID_RE.fullmatch(key) or key.lower() not in by_id for key in literal_keys):
         raise ValueError("The prototype refers to an asset that is not in this revision.")
 
+    data_literal_keys = re.findall(
+        r"STUDIO_DATA\s*\[\s*['\"]([^'\"]+)['\"]\s*\]",
+        source_html,
+        re.IGNORECASE,
+    )
+    if any(
+        not ASSET_ID_RE.fullmatch(key)
+        or key.lower() not in by_id
+        or by_id[key.lower()].get("media_type") != "application/json"
+        for key in data_literal_keys
+    ):
+        raise ValueError("The prototype refers to a JSON data asset that is not in this revision.")
+
     uses_dynamic_dict = bool(
         re.search(r"\bSTUDIO_ASSETS\b", source_html)
         and (
@@ -376,13 +458,27 @@ def render_assets(
             or re.search(r"\bSTUDIO_ASSETS\s*(?:\.(?!hasOwnProperty)|\[[^'\"])|Object\.(?:keys|values|entries)\s*\(\s*STUDIO_ASSETS", source_html)
         )
     )
+    uses_dynamic_data = bool(
+        re.search(r"\bSTUDIO_DATA\b", source_html)
+        and (
+            not data_literal_keys
+            or re.search(r"\bSTUDIO_DATA\s*(?:\.(?!hasOwnProperty)|\[[^'\"])|Object\.(?:keys|values|entries)\s*\(\s*STUDIO_DATA", source_html)
+        )
+    )
     needed_ids = {item["id"] for item in assets} if uses_dynamic_dict else (referenced | {key.lower() for key in literal_keys})
+    needed_json_ids = (
+        {item["id"] for item in assets if item.get("media_type") == "application/json"}
+        if uses_dynamic_data
+        else {key.lower() for key in data_literal_keys}
+    )
 
-    if sum(by_id[asset_id]["size"] for asset_id in needed_ids) > MAX_RENDER_ASSET_BYTES:
+    all_needed_ids = needed_ids | needed_json_ids
+    if sum(by_id[asset_id]["size"] for asset_id in all_needed_ids) > MAX_RENDER_ASSET_BYTES:
         raise ValueError("The version exceeds the combined render asset limit.")
     data_urls: dict[str, str] = {}
+    parsed_json_data: dict[str, Any] = {}
     for item in assets:
-        if item["id"] not in needed_ids:
+        if item["id"] not in all_needed_ids:
             continue
         relative = Path(item["path"])
         file_path = root / relative
@@ -394,9 +490,15 @@ def render_assets(
             raise ValueError("A saved asset is missing; this revision cannot be rendered.") from exc
         if len(content) != item["size"] or hashlib.sha256(content).hexdigest() != item["sha256"]:
             raise ValueError("A saved asset changed; this revision cannot be rendered.")
-        data_urls[item["id"]] = (
-            "data:" + item["media_type"] + ";base64," + base64.b64encode(content).decode("ascii")
-        )
+        if item["id"] in needed_ids:
+            data_urls[item["id"]] = (
+                "data:" + item["media_type"] + ";base64," + base64.b64encode(content).decode("ascii")
+            )
+        if item["id"] in needed_json_ids:
+            try:
+                parsed_json_data[item["id"]] = json.loads(content.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise ValueError("A saved JSON asset could not be decoded.") from exc
 
     rendered = re.sub(
         r"studio-asset:([0-9a-f-]{36})",
@@ -409,6 +511,10 @@ def render_assets(
     injections = []
     if data_urls or re.search(r"\bSTUDIO_ASSETS\b", source_html):
         injections.append('<script>window.STUDIO_ASSETS=Object.freeze(' + serialized + ');</script>')
+    if parsed_json_data or re.search(r"\bSTUDIO_DATA\b", source_html):
+        serialized_data = json.dumps(parsed_json_data, ensure_ascii=True, separators=(",", ":"))
+        serialized_data = serialized_data.replace("</", "<\\/")
+        injections.append('<script>window.STUDIO_DATA=Object.freeze(' + serialized_data + ');</script>')
     if re.search(r"\bTHREE\b", source_html):
         try:
             vendor = vendor_path.read_text(encoding="utf-8")

@@ -19,6 +19,8 @@
   <script src="/static/telemetry.js" defer></script>
   <script src="/static/assets.js" defer></script>
   <script src="/static/router.js" defer></script>
+  <script src="/static/tweaker.js" defer></script>
+  <script src="/static/share.js" defer></script>
   <script src="/static/app.js" defer></script>
 </head>
 <body data-view="start">
@@ -91,7 +93,7 @@
               </label>
               <label class="chip-upload" for="initial-assets">
                 <span id="initial-assets-name">＋ Files</span>
-                <input id="initial-assets" type="file" accept=".png,.jpg,.jpeg,.webp,.mp4,.webm,.glb,image/png,image/jpeg,image/webp,video/mp4,video/webm,model/gltf-binary" multiple>
+                <input id="initial-assets" type="file" accept=".png,.jpg,.jpeg,.webp,.mp4,.webm,.glb,.mp3,.ogg,.woff2,.json,image/png,image/jpeg,image/webp,video/mp4,video/webm,model/gltf-binary,audio/mpeg,audio/ogg,font/woff2,application/json" multiple>
               </label>
               <button class="chip-upload enhance-trigger" type="button" id="enhance-brief">✦ Enhance</button>
               <button class="chip-upload" type="button" id="import-study-welcome" title="Import a portable .zip study archive">↥ Import .zip</button>
@@ -110,7 +112,7 @@
                 </select>
               </div>
               <p class="field-hint">Inspire uses an attached image as a mood and style guide. Reconstruct aims to match its layout. Both apply only if you add an image.</p>
-              <p class="asset-help">Reference: PNG, JPEG, or WebP up to 10 MB. Files: PNG, JPEG, WebP, MP4, WebM, or GLB, 20 MB each and 50 MB per study. The prototype can use attached files.</p>
+              <p class="asset-help">Reference: PNG, JPEG, or WebP up to 10 MB. Files: PNG, JPEG, WebP, MP4, WebM, GLB, MP3, OGG, WOFF2, or JSON (5 MB max for JSON, 20 MB per file, 50 MB active per study). The prototype can use attached files.</p>
             </details>
             <p class="form-error" id="create-error" role="alert" hidden></p>
           </form>
@@ -152,6 +154,7 @@
             </form>
           </div>
           <div class="directions-tools" id="directions-tools" hidden>
+            <button type="button" class="button-primary" id="build-all-directions-btn" hidden>Build all 3 <span aria-hidden="true">↗</span></button>
             <button type="button" class="button-secondary" id="compare-directions-btn" hidden>Compare built directions <span aria-hidden="true">⇄</span></button>
             <button type="button" class="button-secondary" id="toggle-remix-btn" aria-expanded="false" aria-controls="remix-bar">✦ Combine two directions</button>
           </div>
@@ -229,6 +232,7 @@
               <details class="menu export-menu" id="export-menu">
                 <summary class="button-export">Export <span class="arrow-down" aria-hidden="true">↓</span></summary>
                 <div class="menu-panel export-panel" aria-label="Export this version">
+                  <button class="export-item" id="export-share" type="button"><b>Share live link</b><small>Studio / Tailnet URL or instant here.now site</small></button>
                   <a class="export-item" id="export-link" href="#" download><b>HTML file</b><small>The page as one standalone file</small></a>
                   <button class="export-item" id="export-snapshot-desktop" type="button"><b>PNG snapshot (2×)</b><small>Crisp 2560 × 1600 capture of this version</small></button>
                   <button class="export-item" id="export-showcase" type="button"><b>Showcase card</b><small>Editorial board with palette, desktop &amp; mobile</small></button>
@@ -322,6 +326,7 @@
                     </div>
                     <p class="branch-cue" id="branch-cue" hidden></p>
                     <ul class="target-list" id="target-list" aria-label="Parts you picked" hidden></ul>
+                    <section class="visual-tweaker" id="visual-tweaker" aria-label="Live element tweaker" hidden></section>
                     <form class="refine-form" id="refine-form">
                       <label class="sr-only" for="refine-instruction">Describe a change to this saved prototype</label>
                       <textarea id="refine-instruction" class="grow" required maxlength="2000" rows="2" placeholder="Describe any change — visual, structural, or interactive."></textarea>
@@ -415,7 +420,7 @@
         <label class="checkbox-line"><input id="vision-supported" type="checkbox"><span><b>This model accepts image input</b><small>Selected explicitly by you; enables reference images, edit screenshots, and visual reviews.</small></span></label>
 
         <h3 class="settings-group">Limits &amp; reasoning</h3>
-        <div class="settings-grid-3">
+        <div class="settings-grid-2">
           <div>
             <label class="field-label" for="code-max-tokens">Output tokens <span>2k–128k</span></label>
             <input id="code-max-tokens" type="number" min="2000" max="128000" step="100" required>
@@ -430,6 +435,8 @@
             <label class="field-label" for="request-timeout">Timeout (sec) <span>30–3600</span></label>
             <input id="request-timeout" type="number" min="30" max="3600" step="10" required>
           </div>
+        </div>
+        <div class="settings-grid-2">
           <div>
             <label class="field-label" for="reasoning-effort">Reasoning <span>Optional</span></label>
             <select id="reasoning-effort">
@@ -440,6 +447,10 @@
               <option value="high">High</option>
               <option value="max">Max</option>
             </select>
+          </div>
+          <div>
+            <label class="field-label" for="settings-concurrency">Parallel builds <span>1–4</span></label>
+            <input id="settings-concurrency" type="number" min="1" max="4" step="1" value="3" required>
           </div>
         </div>
 
@@ -493,7 +504,7 @@
       </form>
       <section class="skill-result" id="skill-result" hidden>
         <h3 class="settings-group" id="skill-name"></h3>
-        <p class="field-hint">Untested recipe. Edit SKILL.md below if you want, save, then download the bundle.</p>
+        <p class="field-hint" id="skill-recipe-hint">Untested recipe. Edit SKILL.md below if you want, save, then download the bundle.</p>
         <ul class="skill-files" id="skill-files"></ul>
         <label class="field-label" for="skill-md">SKILL.md</label>
         <textarea id="skill-md" class="skill-md" spellcheck="false"></textarea>
@@ -502,6 +513,26 @@
           <button type="button" class="button-text" id="skill-save">Save edits as a new version</button>
           <a class="button-export" id="skill-download" href="#" download>Download bundle <span aria-hidden="true">↓</span></a>
         </div>
+        <section class="skill-verify-section" id="skill-verify-section" aria-label="Skill verification">
+          <div class="skill-verify-head">
+            <div>
+              <p class="overline">Verification harness</p>
+              <h4 class="settings-group">Test this skill on a fresh subject</h4>
+            </div>
+            <span class="lineage-kind-tag" id="skill-verify-status" hidden></span>
+          </div>
+          <label class="sr-only" for="skill-verify-brief">Test brief for skill verification</label>
+          <textarea id="skill-verify-brief" class="grow" rows="2" maxlength="1000" placeholder="Optional: test against a different subject — leave blank for auto brief"></textarea>
+          <div class="skill-verify-actions">
+            <label class="editor-check-opt"><input id="skill-verify-review" type="checkbox"><span>Run visual review</span></label>
+            <button type="button" class="button-secondary" id="skill-verify-btn">Test skill <span aria-hidden="true">↗</span></button>
+          </div>
+          <p class="field-hint" id="skill-verify-summary" hidden></p>
+          <ul class="skill-files" id="skill-verify-checks" hidden></ul>
+          <div class="skill-verify-preview-wrap" id="skill-verify-preview-wrap" hidden>
+            <iframe id="skill-verify-frame" sandbox="allow-scripts" title="Skill verification preview"></iframe>
+          </div>
+        </section>
       </section>
     </div>
   </dialog>
@@ -634,11 +665,11 @@
           <div><p class="overline">Available to this study</p><h3 id="project-assets-title">Prototype files</h3></div>
           <form class="asset-upload-form" id="asset-upload-form">
             <label class="button-secondary asset-browse" for="project-assets-input">Add files <span aria-hidden="true">↥</span></label>
-            <input id="project-assets-input" type="file" accept=".png,.jpg,.jpeg,.webp,.mp4,.webm,.glb,image/png,image/jpeg,image/webp,video/mp4,video/webm,model/gltf-binary" multiple>
+            <input id="project-assets-input" type="file" accept=".png,.jpg,.jpeg,.webp,.mp4,.webm,.glb,.mp3,.ogg,.woff2,.json,image/png,image/jpeg,image/webp,video/mp4,video/webm,model/gltf-binary,audio/mpeg,audio/ogg,font/woff2,application/json" multiple>
             <button class="button-secondary" id="asset-upload-submit" type="submit">Upload <span aria-hidden="true">↗</span></button>
           </form>
         </div>
-        <p class="asset-help">PNG, JPEG, WebP, MP4, WebM, and self-contained GLB · 20 MB per file, 50 MB active per study. Retiring or replacing a file keeps earlier versions intact.</p>
+        <p class="asset-help">PNG, JPEG, WebP, MP4, WebM, GLB, MP3, OGG, WOFF2, and JSON · 20 MB per file (5 MB for JSON), 50 MB active per study. Retiring or replacing a file keeps earlier versions intact.</p>
         <div class="asset-quota-mount" id="asset-quota-mount"></div>
         <ul class="asset-list asset-visual-grid" id="project-assets-list" aria-live="polite"></ul>
         <p class="asset-upload-status" id="asset-upload-status" role="status" aria-live="polite" hidden></p>
@@ -756,6 +787,24 @@
       <p class="overline">Metered telemetry</p>
       <h2 id="usage-title">Token &amp; spend ledger</h2>
       <div id="usage-ledger-mount"></div>
+    </div>
+  </dialog>
+
+  <dialog class="settings-dialog skill-dialog" id="share-dialog" data-component="share" aria-labelledby="share-title">
+    <form method="dialog" class="dialog-chrome"><button class="dialog-close" aria-label="Close share dialog">×</button></form>
+    <div class="settings-content">
+      <p class="overline">Live link</p>
+      <h2 id="share-title">Share this version</h2>
+      <p class="settings-description">Share a frozen standalone build on your studio / Tailnet origin or publish an instant public preview URL.</p>
+      <div class="share-actions-grid">
+        <button type="button" class="button-secondary" id="share-local-btn">Create studio / Tailnet link</button>
+        <button type="button" class="button-primary" id="share-herenow-btn">Publish to here.now <span aria-hidden="true">↗</span></button>
+      </div>
+      <p class="field-hint" id="share-herenow-note">Secret-scanned before upload.</p>
+      <p class="field-hint" id="share-status" role="status" aria-live="polite" hidden></p>
+      <p class="settings-error" id="share-error" role="alert" hidden></p>
+      <h3 class="settings-group">Active links for this version</h3>
+      <ul class="share-list" id="share-list" aria-live="polite"></ul>
     </div>
   </dialog>
 

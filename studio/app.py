@@ -28,7 +28,9 @@ from .assets import (
     MAX_ASSET_BYTES,
     MAX_PROJECT_ASSETS_BYTES,
     ASSET_TYPES,
+    SUPPORTED_ASSET_MESSAGE,
     asset_snapshot,
+    canonicalize_media_type,
     clean_asset_name,
     public_assets,
     render_assets,
@@ -55,7 +57,8 @@ from .store import connect, data_path, init_db, json_dump, json_load, mark_unfin
 
 
 MAX_REFERENCE_BYTES = 10 * 1024 * 1024
-MAX_ACTIVE_OPERATIONS = 4
+MAX_ACTIVE_OPERATIONS = 8
+DEFAULT_MAX_CONCURRENT_BUILDS = 3
 MAX_BRIEF_LENGTH = 5000
 MAX_STEER_LENGTH = 1000
 MAX_INSTRUCTION_LENGTH = 2000
@@ -204,6 +207,13 @@ class SelectionInput(BaseModel):
     palette: list[dict[str, str]] | None = Field(default=None, max_length=6)
 
 
+class BatchSelectionInput(BaseModel):
+    direction_operation_id: str = Field(min_length=1, max_length=100)
+    direction_ids: list[str] = Field(min_length=1, max_length=3)
+    additional_instruction: str = Field(default="", max_length=MAX_INSTRUCTION_LENGTH)
+    palettes: dict[str, list[dict[str, str]]] | None = None
+
+
 class RefinementTarget(BaseModel):
     name: str = Field(default="", max_length=100)
     tag: str = Field(default="", max_length=30)
@@ -250,6 +260,23 @@ class SettingsInput(BaseModel):
     review_enabled: bool | None = None
     auto_improve: bool | None = None
     auto_suggestions: bool | None = None
+    max_concurrent_builds: int | None = Field(default=None, ge=1, le=4)
+
+
+def _max_concurrent_builds(root: Path) -> int:
+    raw = os.environ.get("STUDIO_MAX_CONCURRENT_BUILDS", "").strip()
+    try:
+        with connect(root) as db:
+            row = db.execute("SELECT value FROM settings WHERE key='max_concurrent_builds'").fetchone()
+            if row and str(row["value"]).strip():
+                raw = str(row["value"]).strip()
+    except Exception:
+        pass
+    try:
+        value = int(raw) if raw else DEFAULT_MAX_CONCURRENT_BUILDS
+    except ValueError:
+        value = DEFAULT_MAX_CONCURRENT_BUILDS
+    return max(1, min(4, value))
 
 
 def _review_setting_rows(body: SettingsInput) -> list[tuple[str, str]]:
@@ -260,6 +287,8 @@ def _review_setting_rows(body: SettingsInput) -> list[tuple[str, str]]:
         value = getattr(body, name)
         if value is not None:
             rows.append((name, "true" if value else "false"))
+    if body.max_concurrent_builds is not None:
+        rows.append(("max_concurrent_builds", str(max(1, min(4, body.max_concurrent_builds)))))
     return rows
 
 
@@ -1611,9 +1640,11 @@ async def _generate_artifact(
         "programmatic navigation. Use addEventListener and same-document fragment links. Put a short "
         "descriptive data-component attribute on every meaningful part of the page (header, each card or "
         "panel, controls, key text) and keep those names stable when refining, so the user can point at parts. "
-        "Refer to uploaded media only by the provided asset IDs: use `studio-asset:<id>` in HTML/CSS URLs or "
-        "`STUDIO_ASSETS[\"<id>\"]` in JavaScript. Do not invent media URLs or inline asset bytes. The global "
-        "STUDIO_ASSETS dictionary is supplied at runtime/export. "
+        "Refer to uploaded media only by the provided asset IDs: use `studio-asset:<id>` in HTML/CSS URLs "
+        "(including `<img src>`, `<video src>`, `<audio src>`, and `@font-face` WOFF2 `url(...)`) or "
+        "`STUDIO_ASSETS[\"<id>\"]` in JavaScript. For uploaded JSON data assets, read parsed values directly "
+        "from `STUDIO_DATA[\"<id>\"]` (no `fetch`). Do not invent media URLs or inline asset bytes. The global "
+        "STUDIO_ASSETS and STUDIO_DATA dictionaries are supplied at runtime/export. "
         "If the request calls for 3D, three-dimensional, three D, or WebGL, implement a real Three.js "
         "WebGLRenderer scene; CSS perspective/depth alone does not satisfy it. Do not import THREE or use a "
         "CDN: ONLY core window.THREE and THREE.GLTFLoader are supplied (examples/jsm addons such as "
@@ -2146,7 +2177,7 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
         init_db(root)
         interrupted = mark_unfinished_interrupted(root)
         app.state.data_dir = root
-        app.state.generation_lock = asyncio.Semaphore(1)
+        app.state.generation_lock = asyncio.Semaphore(_max_concurrent_builds(root))
         app.state.tasks = set()
         app.state.operation_tasks = {}
         app.state.interrupted_on_start = interrupted
@@ -2169,18 +2200,26 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
     from .assets import register_lifecycle_routes as register_asset_routes
     from .archive import register_routes as register_archive_routes
     from .diffing import register_routes as register_diff_routes
+    from .formatter import register_routes as register_formatter_routes
     from .profiles import register_routes as register_profile_routes
     from .revisions import register_routes as register_revision_routes
+    from .shares import register_routes as register_share_routes
+    from .skill_verify import register_routes as register_skill_verify_routes
     from .snapshots import register_routes as register_snapshot_routes
     from .telemetry import register_routes as register_telemetry_routes
+    from .tweaks import register_routes as register_tweak_routes
 
     register_asset_routes(app)
     register_diff_routes(app)
+    register_formatter_routes(app)
     register_profile_routes(app)
     register_telemetry_routes(app)
     register_snapshot_routes(app)
     register_archive_routes(app)
     register_revision_routes(app)
+    register_tweak_routes(app)
+    register_skill_verify_routes(app)
+    register_share_routes(app)
 
     @app.exception_handler(RequestValidationError)
     async def safe_validation_error(request: Request, exc: RequestValidationError):
@@ -2251,6 +2290,7 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
             "review_enabled": config.review_enabled,
             "auto_improve": config.auto_improve,
             "auto_suggestions": config.auto_suggestions,
+            "max_concurrent_builds": _max_concurrent_builds(root),
             "active_profile_name": resolved_main.profile_name,
             "active_profile_id": resolved_main.profile_id,
             "key_configured": bool(config.api_key),
@@ -2429,6 +2469,13 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                     (body.api_key,),
                 )
+        if body.max_concurrent_builds is not None:
+            with connect(root) as db:
+                busy = db.execute(
+                    "SELECT COUNT(*) FROM operations WHERE status IN ('queued','running')"
+                ).fetchone()[0]
+            if not busy:
+                request.app.state.generation_lock = asyncio.Semaphore(_max_concurrent_builds(root))
         return await get_settings(request)
 
     @app.post("/api/projects", status_code=201)
@@ -2526,11 +2573,9 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
         if not _get_project(root, project_id):
             raise HTTPException(404, "Project not found.")
         clean_name = clean_asset_name(name)
-        media_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
-        if media_type == "application/octet-stream" and clean_name.lower().endswith(".glb"):
-            media_type = "model/gltf-binary"
+        media_type = canonicalize_media_type(request.headers.get("content-type", ""), clean_name)
         if media_type not in ASSET_TYPES:
-            raise HTTPException(415, "Attach a PNG, JPEG, WebP, MP4, WebM, or GLB asset.")
+            raise HTTPException(415, SUPPORTED_ASSET_MESSAGE)
         content_length = request.headers.get("content-length")
         if content_length:
             try:
@@ -2666,8 +2711,12 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
                     ) OR EXISTS (
                         SELECT 1 FROM revision_snapshots WHERE revision_id=r.id AND status='pending'
                     )
-                ) LIMIT 1""",
-                (project_id,),
+                )
+                UNION ALL
+                SELECT 1 FROM skill_verifications sv
+                WHERE sv.project_id=? AND sv.status IN ('pending','running')
+                LIMIT 1""",
+                (project_id, project_id),
             ).fetchone()
             if active or background:
                 raise HTTPException(409, "Cancel or wait for active work on this study before deleting it.")
@@ -2969,6 +3018,151 @@ def create_app(*, data_dir: Path | None = None) -> FastAPI:
             "alternative_id": alt_id,
             "status": "queued",
         }
+
+    @app.post("/api/projects/{project_id}/alternatives/batch", status_code=202)
+    async def create_alternatives_batch(
+        project_id: str,
+        body: BatchSelectionInput,
+        request: Request,
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ):
+        root = request.app.state.data_dir
+        base_key = _validate_idempotency_key(idempotency_key)
+        unique_ids: list[str] = []
+        for did in body.direction_ids:
+            cleaned = did.strip()
+            if not cleaned or cleaned in unique_ids:
+                continue
+            unique_ids.append(cleaned)
+        if not unique_ids:
+            raise HTTPException(422, "Select at least one direction to build.")
+
+        project_record = _get_project(root, project_id)
+        if not project_record:
+            raise HTTPException(404, "Project not found.")
+        ref_snap = _reference_snapshot(project_record)
+        assets_snap = asset_snapshot(root, project_id)
+        instruction = body.additional_instruction.strip()
+
+        cleaned_palettes: dict[str, list[dict[str, str]]] = {}
+        if body.palettes:
+            for did, raw_pal in body.palettes.items():
+                if raw_pal is None:
+                    continue
+                pal = _clean_palette(raw_pal)
+                if not pal:
+                    raise HTTPException(422, "Each edited palette needs 4 to 6 named hex colors.")
+                cleaned_palettes[did] = pal
+
+        items_out: list[dict[str, Any]] = []
+        to_launch: list[str] = []
+
+        with connect(root, immediate=True) as db:
+            if not db.execute("SELECT id FROM projects WHERE id=?", (project_id,)).fetchone():
+                raise HTTPException(404, "Project not found.")
+            direction_operation = db.execute(
+                "SELECT result_json,status FROM operations WHERE id=? AND project_id=? AND kind='directions'",
+                (body.direction_operation_id, project_id),
+            ).fetchone()
+            if not direction_operation or direction_operation["status"] != "succeeded":
+                raise HTTPException(409, "Generate and save directions before choosing them.")
+            result = json_load(direction_operation["result_json"]) or {}
+            directions_by_id = {
+                str(item.get("id")): item
+                for item in result.get("directions", [])
+                if isinstance(item, dict) and item.get("id")
+            }
+
+            prepared: list[tuple[str, dict[str, Any], str, dict[str, Any], str, Any]] = []
+            new_needed = 0
+            for did in unique_ids:
+                direction = directions_by_id.get(did)
+                if not direction:
+                    raise HTTPException(404, f"Saved direction '{did}' could not be found.")
+                request_data: dict[str, Any] = {
+                    "direction_operation_id": body.direction_operation_id,
+                    "direction_id": did,
+                    "additional_instruction": instruction,
+                    "_reference": ref_snap,
+                    "_assets": assets_snap,
+                }
+                palette = cleaned_palettes.get(did)
+                if palette is not None:
+                    request_data["palette"] = palette
+                fingerprint = _fingerprint(project_id, "prototype", request_data)
+                suffix = re.sub(r"[^A-Za-z0-9._:-]+", "-", did)
+                item_key = f"{base_key}:{suffix}"
+                if len(item_key) > 120:
+                    digest = hashlib.sha256(did.encode("utf-8")).hexdigest()[:16]
+                    item_key = f"{base_key[:100]}:{digest}"
+                prior = db.execute(
+                    "SELECT id,fingerprint,alternative_id FROM operations WHERE idempotency_key=?",
+                    (item_key,),
+                ).fetchone()
+                if prior:
+                    if prior["fingerprint"] != fingerprint:
+                        raise HTTPException(
+                            409,
+                            "This Idempotency-Key was already used for a different request.",
+                        )
+                else:
+                    new_needed += 1
+                prepared.append((did, direction, item_key, request_data, fingerprint, prior))
+
+            pending = db.execute(
+                "SELECT COUNT(*) FROM operations WHERE status IN ('queued', 'running')"
+            ).fetchone()[0]
+            if pending + new_needed > MAX_ACTIVE_OPERATIONS:
+                raise HTTPException(
+                    429,
+                    "The studio already has several operations in progress. Try again shortly.",
+                )
+
+            stamp = _now_stamp()
+            for did, direction, item_key, request_data, fingerprint, prior in prepared:
+                if prior:
+                    items_out.append({
+                        "direction_id": did,
+                        "alternative_id": prior["alternative_id"],
+                        "operation_id": prior["id"],
+                        "status": "existing",
+                    })
+                    continue
+                alt_id = str(uuid.uuid4())
+                op_id = str(uuid.uuid4())
+                palette = request_data.get("palette")
+                db.execute(
+                    "INSERT INTO alternatives(id,project_id,direction_json,status,created_at) "
+                    "VALUES(?,?,?,'generating',?)",
+                    (
+                        alt_id,
+                        project_id,
+                        json_dump({**direction, "palette": palette} if palette else direction),
+                        stamp,
+                    ),
+                )
+                operation_id, duplicate = _create_operation(
+                    db,
+                    operation_id=op_id,
+                    idempotency_key=item_key,
+                    fingerprint=fingerprint,
+                    project_id=project_id,
+                    alternative_id=alt_id,
+                    kind="prototype",
+                    request_data=request_data,
+                )
+                items_out.append({
+                    "direction_id": did,
+                    "alternative_id": alt_id,
+                    "operation_id": operation_id,
+                    "status": "existing" if duplicate else "queued",
+                })
+                if not duplicate:
+                    to_launch.append(operation_id)
+
+        for op_id in to_launch:
+            _launch(request.app, op_id)
+        return {"items": items_out}
 
     @app.post("/api/alternatives/{alternative_id}/generate", status_code=202)
     async def retry_prototype(
